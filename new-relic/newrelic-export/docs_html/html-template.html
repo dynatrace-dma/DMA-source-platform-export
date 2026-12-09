@@ -190,6 +190,19 @@
         li { margin-bottom: 2px; }
         li::marker { color: var(--db-accent-purple); }
 
+        /* Keep an anchored heading clear of the sticky nav */
+        h1, h2, h3, h4 { scroll-margin-top: 96px; }
+
+        /* Screenshots */
+        .content img {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin: 10px 0;
+            border: 1px solid var(--border-light);
+            border-radius: 4px;
+        }
+
         /* Blockquotes */
         blockquote {
             background: var(--content-card);
@@ -249,18 +262,21 @@
                 <div class="logo-text">Dynatrace Migration Assistant</div>
             </div>
             <p class="header-tagline">Migration Intelligence Platform for New Relic to Dynatrace</p>
-            <span class="version-badge"><span class="dot"></span>Version 1.1.0</span>
+            $if(version)$<span class="version-badge"><span class="dot"></span>Export script $version$</span>$endif$
             <div class="doc-title"><h2>$title$</h2></div>
         </div>
     </header>
 
     <nav class="doc-nav">
         <div class="doc-nav-inner">
-            <a href="README-NEWRELIC.html">Setup Guide</a>
-            <a href="INTERACTIVE-WALKTHROUGH.html">Walkthrough</a>
+            <a href="index.html">Home</a>
+            <a href="walkthrough.html">Walkthrough (DMA web)</a>
+            <a href="walkthrough-tenant-app.html">Walkthrough (tenant app)</a>
+            <a href="walkthrough-tenant-app-reference.html">Tenant app reference</a>
+            <a href="feature-coverage.html">Feature coverage</a>
+            <a href="README-NEWRELIC.html">Export Setup Guide</a>
             <a href="EXPORT-SCHEMA.html">Export Schema</a>
             <a href="SCRIPT-GENERATED-ANALYTICS-REFERENCE.html">Analytics Reference</a>
-            <a href="MANUAL-USAGE-QUERIES.html">Manual Usage Queries</a>
         </div>
     </nav>
 
@@ -273,8 +289,9 @@ $body$
             <div class="footer-logo">Dynatrace Migration Assistant</div>
             <p>Migration intelligence for New Relic to Dynatrace Gen3 Grail</p>
             <div class="footer-links">
+                <a href="walkthrough.html">Walkthrough (DMA web)</a>
+                <a href="walkthrough-tenant-app.html">Walkthrough (tenant app)</a>
                 <a href="README-NEWRELIC.html">Setup Guide</a>
-                <a href="INTERACTIVE-WALKTHROUGH.html">Walkthrough</a>
                 <a href="EXPORT-SCHEMA.html">Schema</a>
                 <a href="SCRIPT-GENERATED-ANALYTICS-REFERENCE.html">Analytics</a>
             </div>

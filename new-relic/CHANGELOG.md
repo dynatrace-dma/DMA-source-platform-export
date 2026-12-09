@@ -7,16 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
+- **Walkthrough copies re-synced from dma-platform** (`feature-coverage.md`, `walkthrough.md`), from the branch of dma-platform PR #6370 (stacked on #6366): the Export column names what export script 1.4 collects, compound conditions and secure credentials move to Manual, Pipeline Cloud Rules and metric pruning rules get rows, and the page links the New Relic roadmap.
 - **`nr-supplemental-export.sh` v0.2.0 — `.env` credential support**, ported from the main exporter: loads `NEW_RELIC_USER_API_KEY` / `NEW_RELIC_ACCOUNT_ID` / `NEW_RELIC_REGION` from a `.env` file (current directory first, then repo root) with precedence CLI flags > exported environment > `.env`. Usage text updated (env section now documents the `.env` file and comma-separated account IDs).
 
 ### Fixed
 
+- **`sync-walkthroughs.sh` left links into dma-platform subfolders relative** (for example `./planning/ROADMAP.md`), which broke outside dma-platform. A link to `./DIR/NAME.md` now becomes a GitHub link too, like `./NAME.md`.
 - **`nr-supplemental-export.sh`: `NEW_RELIC_REGION` was dead code** — `REGION` is initialized to `US`, so the `[[ -z "$REGION" ]]` env fallback could never fire; the env var the usage text advertised was silently ignored. Now applied whenever `--region` is not passed explicitly (`REGION_EXPLICIT` flag, same pattern as the main script).
 - **`nr-supplemental-export.sh`: lowercase region rejected** — `--region eu` failed the case-sensitive `US|EU` validation. Region input is now uppercased via the same POSIX `to_upper` helper as the main script (bash 3.2-safe). Verified on bash 3.2.57.
-
 - **`README-NEWRELIC.md` prerequisites corrected — jq, not python3** (docs only, no script change). The detailed setup guide carried over dynabridge-era instructions telling users to install python3 3.6+ and bash 5; the script actually requires jq and targets bash 3.2. Prerequisites table now lists bash 3.2+/curl/jq/tar with install commands, the NerdGraph example pipes to `jq .` instead of `python3 -m json.tool`, and troubleshooting covers `command not found: jq` plus the CRLF auto-fix instead of the obsolete python3/bash-5 entries. The root `README.md` was already correct. (Redone from abandoned-branch commit `6e62f43`, archived at `archive/feature-parity-with-splunk`.)
+
+## [1.4.3] - 2026-12-08
+
+### Fixed
+
+- **Four collectors read only the first page, so large accounts were cut short with no warning.** Each query selected `nextCursor` but never sent it back. They now loop until `nextCursor` is null, through a shared `paged_connection` helper:
+  - `alerts/notification_channels.json` (`--alerts`): destinations and channels are now two queries, each paged on its own cursor. The 1.4.2 query had no cursor at all.
+  - `supplemental/aiWorkflows.json` (`--ai-workflows`)
+  - `supplemental/aiNotificationsDestinations.json` (`--ai-destinations`)
+  - `supplemental/entityTags.json` (`--entity-tags`): paged on `results(cursor:)`.
+
+  File shapes are unchanged. Every page's items are merged, `nextCursor` is null, and `totalCount` comes from the first page. `entityTags.json` keeps `{results, count}`, with `count` now the number of merged entities. If a later page fails, the pages already fetched are kept and the log says `export is INCOMPLETE`. `account_scoped_query` declares `$cursor` only when the body uses it, because GraphQL rejects an unused variable.
+- **`.ps1` v1.0.10: same fix for notification channels.** `-Alerts` now pages destinations and channels separately. The rest of the `.ps1` is unchanged.
+
+Verified with mocked three-page responses for every collector, plus a failed third page. A live export from a New Relic account produced output identical to 1.4.2 / 1.0.9, and NerdGraph accepted every new `cursor` argument. That account fits on one page, so only the mock covers multiple pages.
+
+## [1.4.2] - 2026-12-06
+
+### Fixed
+
+- **v1.4.1 printed a stale-banner warning at every start.** The header comment still read `Version: v1.4.0` while `SCRIPT_VERSION` was `1.4.1`, so the startup drift check wrote `WARNING: header banner says v1.4.0 but this script runs v1.4.1.` to stderr. Exports were unaffected. The banner and `SCRIPT_VERSION` now both read 1.4.2. The `.ps1` help header (`.SYNOPSIS`) said v1.0.7 while the script ran v1.0.9; it now says v1.0.9. The `.ps1` code is unchanged and stays v1.0.9. The v1.4.1 fixes, which were still under Unreleased, now have their own [1.4.1] section.
+
+## [1.4.1] - 2026-12-06
+
+### Fixed
+
+- **🔴 `dma-newrelic-export.ps1`: dashboards, synthetic monitors and workloads stopped at 200 per account (`.ps1` v1.0.7).** The three `entitySearch` loops passed the cursor on `entitySearch(...)` instead of `results(cursor:)`, the bug bash fixed in v1.3.5, so only the first page of 200 of each type was exported, with no error. The cursor now goes on `results`, and a failed search page logs `<Type> search page N failed — export is INCOMPLETE`, as bash does. Issue #13.
+- **🔴 `.ps1`: synthetic monitors had no `locations` (`.ps1` v1.0.7).** NerdGraph has no locations field on `SyntheticMonitorEntity`; a monitor's run locations are only in its `publicLocation` and `privateLocation` tags. `Export-SyntheticsForAccount` now lifts both into `locations: [{label, type}]`, public first, then private, as bash does (v1.3.4, both keys and `type` since v1.3.6). A monitor with neither tag gets `locations: []`. Issue #13.
+- **`.ps1`: the dashboard and monitor exports threw on 0 items or on a failed search page.** The same unroll as the v1.0.6 workloads fix: `$pageGuids = if (...) { @(...) } else { @() }` gave `$null` for 0 GUIDs, and StrictMode threw `The property 'Count' cannot be found`, which ended the whole run. Their reads now use `Get-JsonPath` wrapped in `@()`, their accumulators are wrapped in `@()`, and `dashboards.json` and `monitors.json` are always written as arrays (before, 1 item was written as a bare object). A failed monitor detail batch now logs `export is INCOMPLETE`.
+- **🔴 `.ps1`: the export stopped with an error on an account with no alert policies, NRQL conditions or notification channels (`.ps1` v1.0.8).** The same unroll: an `if` statement used as a value gives `$null` for 0 items, and StrictMode threw `The property 'Count' cannot be found`, which ended the whole run. It also stopped on 0 accounts, and `--rbac` stopped when the organization has exactly one authentication domain (its id unrolled to a string). Issue #14.
+- **`.ps1`: list files held `null` for 0 items or a bare object for 1 item instead of a JSON array (`.ps1` v1.0.8).** `policies.json`, `nrql_conditions.json`, `_rbac/users.json`, `_rbac/groups.json`, `_systeminfo/accounts.json`, the `destinations` and `channels` lists in `notification_channels.json`, and usage-analytics NRQL results are now always arrays, also across pages and when every API call fails. Verified with mocked NerdGraph responses of 0, 1, 2 and 3 items (page size 1) under `Set-StrictMode -Version Latest`. Issue #14.
+- **Workload definitions: every batch query was rejected above 6 workloads (bash v1.4.1, `.ps1` v1.0.9).** Phase 3 of the workload export asked for the definitions of 25 workloads in one query. One workload costs 36 NerdGraph fields (3 more for the query root), and NerdGraph rejects a query over 225 fields as too complex, so any account with more than 6 workloads failed each batch, retried it 3 times and then fetched its workloads one at a time. No data was lost, but the run made extra calls and logged a warning per batch. Both scripts now send 5 workloads per definitions query (183 fields), set by `WORKLOAD_DEF_BATCH` / `$WorkloadDefBatch`. Verified with mocked NerdGraph responses that reject a query over 225 fields: for 0, 1, 5, 6, 7, 8 and 13 workloads every workload keeps its definition with no rejected batch (before: 7 or more workloads gave a rejected batch and one query per workload). Issue #17.
+
+## [1.4.0] - 2026-12-06
+
+### Added
+
+- **Non-NRQL alert conditions** (`alerts/translated_conditions.json`). `--alerts` now also exports APM, Browser, Mobile, Infrastructure, Synthetics and multi-location conditions, each rendered as an NRQL condition by `asNrqlConditionsSearch`, with its `sourceProduct`. Infrastructure "host not reporting" conditions come back with empty `terms`, because their threshold is a silence duration.
+- **Compound alert conditions** (`alerts/compound_conditions.json`), with their component condition ids and trigger expression.
+- **Legacy REST v2 alert channels** (`alerts/legacy_channels.json`). Channels created with the REST API still notify for policies never moved to workflows, and NerdGraph does not return them. The script reads them from REST v2 (its only REST call), writes a channel only when it is linked to a policy exported for that account, and redacts configuration except a short allowlist of non-secret keys; `base_url` keeps only scheme and host.
+- **Synthetics content.** `--synthetics` now adds step monitors' `steps` to `monitors.json` and exports `private_locations.json` (no keys), `secure_credentials.json` (names and descriptions only, never values) and `downtimes.json` (schedule and the monitors each downtime covers).
+- **`--synthetic-scripts`** adds scripted monitors' script text to `monitors.json`. Scripts can hold hard-coded URLs, user names or other customer detail, so it is off by default and not part of `--all`. The `script { text }` selection is in the NerdGraph schema but not yet verified on a live account.
+- **5 more supplemental types (13 in all):** `--data-partitions`, `--log-obfuscation`, `--pipeline-cloud-rules`, `--key-transactions` and `--browser-apps` write `logDataPartitionRules.json`, `logObfuscation.json`, `pipelineCloudRules.json`, `keyTransactions.json` and `browserApplications.json` under `supplemental/`.
+- **Docs site on GitHub Pages.** The `Docs site` workflow (`.github/workflows/pages.yml`) builds `newrelic-export/docs_markdown/` with `build-docs.sh --out _site` and publishes it when a docs change lands on `main`. The site adds a landing page (`index.md`) and the three DMA New Relic walkthroughs with their screenshots: the internal DMA web product walkthrough, the tenant app walkthrough, and its reference. `sync-walkthroughs.sh` copies them from a dma-platform checkout, because dma-platform stays their source.
+- **Feature coverage page.** `feature-coverage.md` lists New Relic features, whether DMA migrates each one and how confident the conversion is, including what the export cannot collect. `sync-walkthroughs.sh` copies it from dma-platform with the walkthroughs, and the nav and landing page link to it.
+- **`build-docs.sh --out DIR`** renders the whole site into another directory and copies the screenshots and logo with it.
+
+### Changed
+
+- `build-docs.sh` reads the docs as GitHub Flavored Markdown, so heading ids keep their leading numbers (`#1-get-ready`), and a pandoc filter (`md-links.lua`) turns links to `.md` pages into links to the rendered `.html` pages.
+- The HTML template's nav and footer list the pages that exist. Before, they linked to `INTERACTIVE-WALKTHROUGH.html` and `MANUAL-USAGE-QUERIES.html`, which were never in this repo. The version badge shows the export script version from `README.md` instead of a fixed `1.1.0`. Screenshots fit the page width, and a heading opened from a link is no longer hidden under the sticky nav.
+- `manifest.json`: `statistics` and `counts` gain `translated_conditions`, `compound_conditions`, `legacy_channels`, `synthetic_downtimes`, `synthetic_private_locations`, `synthetic_secure_credentials` and `synthetic_monitors_with_content`; `export_options` gains `synthetic_scripts`; the supplemental options and statistics list the 5 new types.
+- None of the v1.4.0 additions are in the PowerShell script yet (issue #13). Its v1.0.7 fixes are listed under [1.4.1].
 
 ## [1.3.10] - 2026-11-14
 

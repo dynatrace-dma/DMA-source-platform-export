@@ -1,7 +1,7 @@
 # DMA New Relic Export Script
 
-**Version**: 1.3.10
-**Last Updated**: November 2026
+**Version**: 1.4.3
+**Last Updated**: December 2026
 
 > **Developed for Dynatrace One by Enterprise Solutions & Architecture**
 > *An ACE Services Division of Dynatrace*
@@ -16,7 +16,15 @@ As of **v1.2.0** the exporter also captures the 8 supplemental object types that
 
 As of **v1.3.0** the exporter emits **one archive per account** — `dma_export_newrelic_<account_id>_<timestamp>.tar.gz` for each account in the run — instead of a single combined multi-account archive. The DMA treats a New Relic account as a Dynatrace-tenant-equivalent (its own org/team/environment, e.g. prod vs nonprod), so each account is a distinct migration scope/target: **import each archive into the DMA New Relic App as its own project.** Each per-account archive contains exactly one `account_<id>/` tree + a single-account `manifest.json` (with exact per-account `counts`) and the shared `_systeminfo`/summary/log, so it stands alone. (A multi-account run simply produces multiple files.)
 
-> **PowerShell note:** the `.ps1` Windows port does **not** yet include the 8 supplemental object types (v1.2.0) or the per-account archive split (v1.3.0) — that parity work is a separate follow-up.
+As of **v1.4.0** the export covers more of an account:
+
+- `--alerts` also writes non-NRQL conditions (APM, Browser, Mobile, Infrastructure, Synthetics and multi-location) in their NRQL form (`translated_conditions.json`), compound conditions (`compound_conditions.json`) and legacy REST v2 alert channels (`legacy_channels.json`, with credentials redacted).
+- `--synthetics` also writes the steps of step monitors, private locations (`private_locations.json`, without location keys), secure credential names (`secure_credentials.json`, never the values) and monitor downtimes (`downtimes.json`).
+- The script text of scripted monitors is exported only with **`--synthetic-scripts`**. This flag is off by default and `--all` does not turn it on, because scripts can hold customer logic.
+- Five more supplemental types, 13 in all: `--data-partitions`, `--log-obfuscation`, `--pipeline-cloud-rules`, `--key-transactions` and `--browser-apps`.
+- `manifest.json` counts each new object type under `statistics` and `counts`, and `supplemental.statistics`.
+
+> **PowerShell note:** the `.ps1` Windows port does **not** yet include the supplemental object types (v1.2.0), the per-account archive split (v1.3.0) or the v1.4.0 additions. That parity work is a separate follow-up.
 
 ---
 
@@ -116,14 +124,16 @@ Both scripts produce an identical `.tar.gz` archive that can be uploaded directl
 
 | Bash Flag | PowerShell Flag | Description | Default |
 |---|---|---|---|
-| `--all` | `-All` | Export dashboards, alerts, synthetics, workloads, service levels | off |
+| `--all` | `-All` | Export dashboards, alerts, synthetics, workloads, service levels and the 13 supplemental types | off |
 | `--dashboards` | `-Dashboards` | Dashboards and NRQL widget queries | off |
-| `--alerts` | `-Alerts` | Alert policies and NRQL conditions | off |
-| `--synthetics` | `-Synthetics` | Synthetic monitor configurations | off |
+| `--alerts` | `-Alerts` | Alert policies, NRQL conditions, non-NRQL conditions (as NRQL), compound conditions and legacy channels | off |
+| `--synthetics` | `-Synthetics` | Synthetic monitors (with step-monitor steps), private locations, secure credential names and downtimes | off |
+| `--synthetic-scripts` | — | Also export the script text of scripted monitors (bash only; not part of `--all`) | off |
 | `--workloads` | `-Workloads` | Workload configurations | off |
 | `--service-levels` | `-ServiceLevels` | Service level indicators (SLOs) | off |
 | `--rbac` | `-Rbac` | Users and groups (contains PII — opt-in) | off |
 | `--usage` | `-Usage` | Usage analytics via NRQL audit queries (opt-in) | off |
+| `--supplemental` | — | All 13 supplemental types (bash only); one type with `--<type>`, e.g. `--key-transactions`; subtract with `--no-<type>` or `--no-supplemental` | off |
 | `--region US\|EU` | `-Region US\|EU` | API region (default: US) | US |
 | `--accounts IDs` | `-Accounts IDs` | Comma-separated account IDs (auto-discovers if omitted) | auto |
 | `--anonymize` | `-Anonymize` | Also produce a SHA-256 masked archive | off |
@@ -151,9 +161,16 @@ dma_export_newrelic_YYYYMMDDTHHMMSSZ.tar.gz
     ├── alerts/
     │   ├── policies.json                  # Alert policy definitions
     │   ├── nrql_conditions.json           # NRQL alert conditions with queries
+    │   ├── translated_conditions.json     # Non-NRQL conditions in NRQL form (v1.4.0)
+    │   ├── compound_conditions.json       # Compound conditions (v1.4.0)
+    │   ├── legacy_channels.json           # REST v2 channels, redacted (v1.4.0)
     │   └── notification_channels.json     # Destinations and channels
     ├── synthetics/
-    │   └── monitors.json                  # Synthetic monitor configurations
+    │   ├── monitors.json                  # Monitors (+ steps; script text with --synthetic-scripts)
+    │   ├── private_locations.json         # Private locations, no keys (v1.4.0)
+    │   ├── secure_credentials.json        # Credential names only (v1.4.0)
+    │   └── downtimes.json                 # Monitor downtimes (v1.4.0)
+    ├── supplemental/                      # The 13 supplemental types, one JSON file each
     ├── workloads/
     │   └── workloads.json                 # Workload entity definitions
     ├── service_levels/
