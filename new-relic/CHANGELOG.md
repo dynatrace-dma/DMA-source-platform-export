@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`README-NEWRELIC.md` Known Limitations predated export script 1.4.0** (docs only). Three rows said things 1.4.0 changed: legacy notification channels "not exported", only NRQL conditions exported, and scripted monitors' source "not returned". They now say legacy channels and non-NRQL conditions (in NRQL form) are exported by bash from v1.4.0, and script text with `--synthetic-scripts`. Each row says what is still missing and that the PowerShell script lacks it.
 - **`sync-walkthroughs.sh` left links into dma-platform subfolders relative** (for example `./planning/ROADMAP.md`), which broke outside dma-platform. A link to `./DIR/NAME.md` now becomes a GitHub link too, like `./NAME.md`.
 - **`nr-supplemental-export.sh`: `NEW_RELIC_REGION` was dead code** — `REGION` is initialized to `US`, so the `[[ -z "$REGION" ]]` env fallback could never fire; the env var the usage text advertised was silently ignored. Now applied whenever `--region` is not passed explicitly (`REGION_EXPLICIT` flag, same pattern as the main script).
 - **`nr-supplemental-export.sh`: lowercase region rejected** — `--region eu` failed the case-sensitive `US|EU` validation. Region input is now uppercased via the same POSIX `to_upper` helper as the main script (bash 3.2-safe). Verified on bash 3.2.57.

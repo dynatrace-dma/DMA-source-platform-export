@@ -271,8 +271,8 @@ Normal. Each resource type requires paginated API calls. A 500-dashboard account
 
 | Limitation | Detail |
 |---|---|
-| Legacy notification channels | Old-style notification channels (pre-2022) are in REST API v2 only — not exported |
-| APM alert conditions | Only NRQL-based conditions are exported; APM metric conditions require REST API v2 |
+| Legacy notification channels | Exported from REST API v2 (bash, from v1.4.0) only when linked to an exported policy, with configuration redacted except a few non-secret keys. The PowerShell script does not export them |
+| Non-NRQL alert conditions | Exported in NRQL form (bash, from v1.4.0), so the original APM, Browser, Mobile or Infrastructure condition settings are not kept. Infrastructure "host not reporting" conditions have no threshold term. The PowerShell script exports NRQL conditions only |
 | Dashboard permissions | Private dashboards owned by other users may return empty widgets |
-| Synthetic scripted monitors | Script source code is not returned by the entity search API |
+| Synthetic scripted monitors | Script text is exported only with `--synthetic-scripts` (bash, from v1.4.0; off by default and not in `--all`), because scripts can hold URLs, user names or other customer detail. Not yet verified on a live account |
 | Usage analytics accuracy | `NrAuditEvent` retention varies by account tier (typically 30–90 days) |
