@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    DMA New Relic Export Script v1.0.10
+    DMA New Relic Export Script v1.0.11
 
 .DESCRIPTION
     Exports New Relic dashboards, alerts, synthetic monitors, workloads, service
@@ -97,7 +97,7 @@ $ErrorActionPreference = "Stop"
 # =============================================================================
 # CONSTANTS
 # =============================================================================
-$ScriptVersion    = "1.0.10"
+$ScriptVersion    = "1.0.11"
 $SchemaVersion    = "1.0"
 $ApiEndpointUS    = "https://api.newrelic.com/graphql"
 $ApiEndpointEU    = "https://api.eu.newrelic.com/graphql"
@@ -1190,7 +1190,7 @@ function Generate-Summary {
         "1. Upload this archive to the DMA New Relic App in your Dynatrace tenant",
         "2. Use the Dashboard Workspace to preview and translate NRQL queries to DQL",
         "3. Review alert conditions in the Alerts Workspace for Dynatrace equivalents",
-        "4. Map New Relic workloads to Dynatrace Management Zones",
+        "4. Review workloads, which become Grail filter segments, and map their entities by hand",
         "5. Review synthetic monitors in the Synthetics Workspace",
         "",
         "## Migration Mapping Reference",
@@ -1199,11 +1199,11 @@ function Generate-Summary {
         "|---|---|",
         "| Dashboard (NRQL widgets) | Dashboard (DQL tiles) |",
         "| NRQL query | DQL query |",
-        "| Alert policy + NRQL condition | Metric event alert or DQL-based alert |",
+        "| Alert policy + NRQL condition | Davis anomaly detector, or an alert pool entry |",
         "| Synthetic monitor | Browser/HTTP monitor |",
-        "| Workload | Management Zone |",
-        "| Service level indicator | SLO |",
-        "| Notification destination | Notification integration |"
+        "| Workload | Grail filter segment (map the entities by hand) |",
+        "| Service level indicator | Platform SLO |",
+        "| Notification destination | Alert pool channel (created empty) |"
     )
 
     Set-Content -Path (Join-Path $OutputDir "dma-env-summary.md") -Value ($lines -join "`n") -Encoding UTF8

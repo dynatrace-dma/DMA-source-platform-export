@@ -1,6 +1,6 @@
 # DMA New Relic Export Script
 
-**Version**: 1.4.3
+**Version**: 1.4.4
 **Last Updated**: December 2026
 
 > **Developed for Dynatrace One by Enterprise Solutions & Architecture**
@@ -230,11 +230,11 @@ dma_export_newrelic_YYYYMMDDTHHMMSSZ.tar.gz
 |---|---|
 | Dashboard (NRQL widgets) | Dashboard (DQL tiles) |
 | NRQL query | DQL query |
-| Alert policy + NRQL condition | Metric event alert or DQL-based alert |
+| Alert policy + NRQL condition | Davis anomaly detector, or an alert pool entry |
 | Synthetic monitor | Browser/HTTP monitor |
-| Workload | Management Zone |
-| Service level indicator | SLO |
-| Notification destination | Notification integration |
+| Workload | Grail filter segment (map the entities by hand) |
+| Service level indicator | Platform SLO |
+| Notification destination | Alert pool channel (created empty) |
 
 ---
 

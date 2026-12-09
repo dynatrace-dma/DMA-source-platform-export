@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`nr-supplemental-export.sh`: lowercase region rejected** — `--region eu` failed the case-sensitive `US|EU` validation. Region input is now uppercased via the same POSIX `to_upper` helper as the main script (bash 3.2-safe). Verified on bash 3.2.57.
 - **`README-NEWRELIC.md` prerequisites corrected — jq, not python3** (docs only, no script change). The detailed setup guide carried over dynabridge-era instructions telling users to install python3 3.6+ and bash 5; the script actually requires jq and targets bash 3.2. Prerequisites table now lists bash 3.2+/curl/jq/tar with install commands, the NerdGraph example pipes to `jq .` instead of `python3 -m json.tool`, and troubleshooting covers `command not found: jq` plus the CRLF auto-fix instead of the obsolete python3/bash-5 entries. The root `README.md` was already correct. (Redone from abandoned-branch commit `6e62f43`, archived at `archive/feature-parity-with-splunk`.)
 
+## [1.4.4] - 2026-12-09
+
+### Fixed
+
+- **The export summary told users to map workloads to Management Zones.** After every run, `dma-env-summary.md` (bash and `.ps1`) said "Map New Relic workloads to Dynatrace Management Zones", and its Migration Mapping Reference had `Workload | Management Zone`. The README had the same table. Management zones cannot filter Grail data, and DMA turns a workload into a Grail filter segment. The step now says to review workloads, which become Grail filter segments, and to map their entities by hand.
+- **Three more rows of that table did not match what DMA produces.** Alert conditions now map to "Davis anomaly detector, or an alert pool entry", service level indicators to "Platform SLO", and notification destinations to "Alert pool channel (created empty)". The wording follows the feature coverage page. Exports are otherwise unchanged; `.ps1` is now v1.0.11.
+
 ## [1.4.3] - 2026-12-08
 
 ### Fixed

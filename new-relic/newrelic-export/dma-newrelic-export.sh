@@ -11,7 +11,7 @@ fi
 #
 #  DMA New Relic Export Script
 #
-#  Version: v1.4.3            Released: 2026-12-08
+#  Version: v1.4.4            Released: 2026-12-09
 #
 #  (This line and the SCRIPT_VERSION constant are checked against each other at
 #   startup — if they ever disagree the script says so on stderr. The banner
@@ -109,7 +109,7 @@ set -o pipefail  # Fail on pipe errors (not set -e — we handle errors graceful
 # SCRIPT CONFIGURATION
 # =============================================================================
 
-readonly SCRIPT_VERSION="1.4.3"
+readonly SCRIPT_VERSION="1.4.4"
 
 # Banner/constant drift guard. The header comment is what a human reads when
 # they open this file, so it must not silently disagree with what actually runs
@@ -2577,7 +2577,7 @@ generate_summary() {
 1. Upload this archive to the DMA New Relic App in your Dynatrace tenant
 2. Use the Dashboard Workspace to preview and translate NRQL queries to DQL
 3. Review alert conditions in the Alerts Workspace for Dynatrace equivalents
-4. Map New Relic workloads to Dynatrace Management Zones
+4. Review workloads, which become Grail filter segments, and map their entities by hand
 5. Review synthetic monitors in the Synthetics Workspace
 
 ## Migration Mapping Reference
@@ -2586,11 +2586,11 @@ generate_summary() {
 |---|---|
 | Dashboard (NRQL widgets) | Dashboard (DQL tiles) |
 | NRQL query | DQL query |
-| Alert policy + NRQL condition | Metric event alert or DQL-based alert |
+| Alert policy + NRQL condition | Davis anomaly detector, or an alert pool entry |
 | Synthetic monitor | Browser/HTTP monitor |
-| Workload | Management Zone |
-| Service level indicator | SLO |
-| Notification destination | Notification integration |
+| Workload | Grail filter segment (map the entities by hand) |
+| Service level indicator | Platform SLO |
+| Notification destination | Alert pool channel (created empty) |
 "
 
     echo "$summary_lines" > "$OUTPUT_DIR/dma-env-summary.md"
