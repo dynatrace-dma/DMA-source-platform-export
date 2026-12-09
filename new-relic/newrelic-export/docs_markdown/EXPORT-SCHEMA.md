@@ -39,9 +39,22 @@ dma_export_newrelic_TIMESTAMP/
     ├── alerts/                            # Only with --alerts or --all
     │   ├── policies.json
     │   ├── nrql_conditions.json
+    │   ├── translated_conditions.json     # v1.4.0
+    │   ├── compound_conditions.json       # v1.4.0
+    │   ├── legacy_channels.json           # v1.4.0
     │   └── notification_channels.json
     ├── synthetics/                        # Only with --synthetics or --all
-    │   └── monitors.json
+    │   ├── monitors.json
+    │   ├── private_locations.json         # v1.4.0
+    │   ├── secure_credentials.json        # v1.4.0
+    │   └── downtimes.json                 # v1.4.0
+    ├── supplemental/                      # Only with --all, --supplemental or --<type>
+    │   ├── ...                            # The 8 types of v1.2.0
+    │   ├── logDataPartitionRules.json     # v1.4.0, --data-partitions
+    │   ├── logObfuscation.json            # v1.4.0, --log-obfuscation
+    │   ├── pipelineCloudRules.json        # v1.4.0, --pipeline-cloud-rules
+    │   ├── keyTransactions.json           # v1.4.0, --key-transactions
+    │   └── browserApplications.json       # v1.4.0, --browser-apps
     ├── workloads/                         # Only with --workloads or --all
     │   └── workloads.json
     ├── service_levels/                    # Only with --service-levels or --all
@@ -75,6 +88,7 @@ Master index file. Always present.
     "dashboards": true,
     "alerts": true,
     "synthetics": true,
+    "synthetic_scripts": false,
     "workloads": true,
     "service_levels": true,
     "rbac": false,
@@ -88,7 +102,14 @@ Master index file. Always present.
       "nrql_conditions": 87,
       "synthetic_monitors": 34,
       "workloads": 5,
-      "service_level_indicators": 12
+      "service_level_indicators": 12,
+      "translated_conditions": 31,
+      "compound_conditions": 2,
+      "legacy_channels": 4,
+      "synthetic_downtimes": 3,
+      "synthetic_private_locations": 1,
+      "synthetic_secure_credentials": 6,
+      "synthetic_monitors_with_content": 9
     },
     "account_8901234": {
       "dashboards": 67,
@@ -105,6 +126,13 @@ Master index file. Always present.
   ]
 }
 ```
+
+The seven counts after `service_level_indicators` were added in v1.4.0. Each is 0 when its file is absent. The flat
+`counts` block sums every account's statistics. `synthetic_monitors_with_content` counts monitors that carry `steps`
+or `script`. The `supplemental` block holds `options` (one flag per supplemental type, including the v1.4.0
+`log_data_partition_rules`, `log_obfuscation`, `pipeline_cloud_rules`, `key_transactions` and `browser_applications`)
+and per-account `statistics` (with `log_data_partition_rules`, `log_obfuscation_rules`, `pipeline_cloud_rules`,
+`key_transactions` and `browser_applications`).
 
 ---
 
@@ -296,6 +324,45 @@ v1.3.7 (`.ps1` v1.0.3). Earlier archives lack them, so every threshold reads as 
 
 ---
 
+## account_ACCOUNTID/alerts/translated_conditions.json (v1.4.0)
+
+Every alert condition that is not an NRQL condition (APM, Browser, Mobile, Infrastructure, Synthetics and
+multi-location conditions), in the NRQL form that NerdGraph's `asNrqlConditionsSearch` returns. Each item has the
+`nrql_conditions.json` shape (`nrql`, `terms`, `signal`, `expiration`) plus `sourceProduct` (`APM`, `BROWSER`,
+`INFRASTRUCTURE`, `MOBILE`, `SERVERS` or `SYNTHETICS`). NRQL conditions are not repeated here. An infrastructure
+"host not reporting" condition has empty `terms`, because its threshold is a silence duration.
+
+## account_ACCOUNTID/alerts/compound_conditions.json (v1.4.0)
+
+An array of compound conditions: `id`, `name`, `description`, `enabled`, `policyId`, `triggerExpression`,
+`thresholdDuration`, `facetMatchingBehavior`, `runbookUrl`, `titleTemplate`, `entityGuid` and `componentConditions`
+(`alias`, `id`). Component ids are NRQL condition ids from `nrql_conditions.json`; `triggerExpression` refers to them
+by alias.
+
+## account_ACCOUNTID/alerts/legacy_channels.json (v1.4.0)
+
+Legacy alert channels, read from REST API v2 (they are not in NerdGraph):
+
+```json
+{
+  "complete": true,
+  "channels": [
+    { "id": 111, "name": "ops-slack", "type": "slack",
+      "configuration": { "url": "***REDACTED***", "channel": "#ops" },
+      "links": { "policy_ids": [222] } }
+  ],
+  "unattributed_channels": 1,
+  "_note": "..."
+}
+```
+
+A channel is written only when one of its `policy_ids` is a policy in this account's `policies.json`. Channels linked
+to no policy are counted in `unattributed_channels`, not written. Every configuration value is redacted except
+`payload_type`, `payload`, `include_json_attachment`, `channel`, `recipients`, `teams`, `tags` and `region`;
+`base_url` keeps only its scheme and host. `complete` is `false` when a page failed.
+
+---
+
 ## account_ACCOUNTID/alerts/notification_channels.json
 
 ```json
@@ -339,8 +406,8 @@ v1.3.7 (`.ps1` v1.0.3). Earlier archives lack them, so every threshold reads as 
     "period": "EVERY_5_MINUTES",
     "status": "ENABLED",
     "locations": [
-      { "label": "AWS_US_EAST_1" },
-      { "label": "AWS_EU_WEST_1" }
+      { "label": "Washington, DC, USA", "type": "public" },
+      { "label": "Minion A", "type": "private" }
     ],
     "tags": [
       { "key": "env", "values": ["production"] }
@@ -349,9 +416,34 @@ v1.3.7 (`.ps1` v1.0.3). Earlier archives lack them, so every threshold reads as 
 ]
 ```
 
+`locations` is built from the monitor's `publicLocation` and `privateLocation` tags, because NerdGraph has no locations field on `SyntheticMonitorEntity`: public entries first, then private, each with its `type`. A monitor with neither tag has `locations: []`. Bash has written `locations` since v1.3.4 (both tags and `type` since v1.3.6); the `.ps1` since v1.0.7.
+
 `monitorType` values: `SIMPLE`, `BROWSER`, `SCRIPT_BROWSER`, `SCRIPT_API`, `SIMPLE_API`, `CERT_CHECK`, `BROKEN_LINKS`
 
 `period` values: `EVERY_MINUTE`, `EVERY_5_MINUTES`, `EVERY_10_MINUTES`, `EVERY_15_MINUTES`, `EVERY_30_MINUTES`, `EVERY_HOUR`, `EVERY_6_HOURS`, `EVERY_12_HOURS`, `EVERY_DAY`
+
+Since v1.4.0 a monitor can carry two more fields:
+
+- `steps` (`STEP_MONITOR` only): the ordered steps, each with `ordinal`, `type` and `values`. Always exported with `--synthetics`.
+- `script` (`SCRIPT_API` and `SCRIPT_BROWSER` only): the script text. Exported **only with `--synthetic-scripts`**. Scripts can hold customer logic, so `--all` does not include them.
+
+---
+
+## account_ACCOUNTID/synthetics/private_locations.json (v1.4.0)
+
+An array of private locations: `guid`, `name`, `accountId` and `tags`. The tags hold `locationId`, `minionCount`,
+`shared` and `verifiedScriptExecution`. The key that minions authenticate with is never requested.
+
+## account_ACCOUNTID/synthetics/secure_credentials.json (v1.4.0)
+
+An array of `guid`, `name`, `accountId`, `secureCredentialId`, `description` and `updatedAt`. Monitors refer to a
+credential by name (`$secure.NAME`), so the target needs the same names. No value is ever requested; the API cannot
+return one.
+
+## account_ACCOUNTID/synthetics/downtimes.json (v1.4.0)
+
+An array of monitor downtimes: `guid`, `name`, `accountId`, the schedule taken from the tags (`type`, `weekDay`,
+`startTime`, `endTime`, `timezone` for a weekly downtime), the raw `tags`, and the monitors each downtime covers.
 
 ---
 
@@ -513,6 +605,18 @@ Only present with `--usage`. See [SCRIPT-GENERATED-ANALYTICS-REFERENCE.md](SCRIP
 | `alerts_most_fired.json` | `NrAiIncident` | 90 days |
 | `users_most_active.json` | `NrAuditEvent` | 90 days |
 | `ingest_by_data_type.json` | `NrConsumption` | 30 days |
+
+---
+
+## account_ACCOUNTID/supplemental/ — v1.4.0 types
+
+| File | Flag | Content |
+|---|---|---|
+| `logDataPartitionRules.json` | `--data-partitions` | Array of log data-partition rules |
+| `logObfuscation.json` | `--log-obfuscation` | `{expressions, rules}`. Reading them needs a role with log obfuscation permission; a denial is recorded in `_error` and the export goes on |
+| `pipelineCloudRules.json` | `--pipeline-cloud-rules` | `{rules}`: pipeline cloud rules scoped to this account (they replace NRQL drop rules) |
+| `keyTransactions.json` | `--key-transactions` | Array of APM key transactions with `metricName`, `apdexTarget` and `browserApdexTarget` |
+| `browserApplications.json` | `--browser-apps` | Array of browser (RUM) application entities with their settings |
 
 ---
 

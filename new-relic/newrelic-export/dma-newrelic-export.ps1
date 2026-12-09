@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    DMA New Relic Export Script v1.0.6
+    DMA New Relic Export Script v1.0.10
 
 .DESCRIPTION
     Exports New Relic dashboards, alerts, synthetic monitors, workloads, service
@@ -97,13 +97,17 @@ $ErrorActionPreference = "Stop"
 # =============================================================================
 # CONSTANTS
 # =============================================================================
-$ScriptVersion    = "1.0.6"
+$ScriptVersion    = "1.0.10"
 $SchemaVersion    = "1.0"
 $ApiEndpointUS    = "https://api.newrelic.com/graphql"
 $ApiEndpointEU    = "https://api.eu.newrelic.com/graphql"
 $ApiRetryCount    = 3
 $ApiDelayMs       = 50
 $EntityFetchBatch = 25
+# Workload definitions per batch query: one workload costs 36 NerdGraph fields
+# (plus 3 for the query root) and NerdGraph rejects a query over 225 fields,
+# so a batch of 25 always failed above 6 workloads (issue #17).
+$WorkloadDefBatch = 5
 $ScriptStartTime  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $ScriptStartEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
@@ -255,10 +259,13 @@ function Merge-Arrays {
 function Export-Accounts {
     Log-Info "Exporting account information..."
     $response = Invoke-NerdGraph '{ actor { accounts { id name } } }'
-    $accounts  = if ($response) { @($response.data.actor.accounts) } else { @() }
-    Save-Json -Data $accounts -Path (Join-Path $OutputDir "_systeminfo/accounts.json")
+    # @(Get-JsonPath ...), not `if (...) { @(...) }`: an if-statement unrolls its
+    # output, so 0 accounts gave $null (StrictMode threw on .Count) and 1 gave a
+    # bare object. The comma keeps the array whole on return (issue #14).
+    $accounts  = @(Get-JsonPath $response 'data.actor.accounts')
+    Save-Json -Data $accounts -Path (Join-Path $OutputDir "_systeminfo/accounts.json") -AsArray
     Log-Ok "Exported $($accounts.Count) accounts"
-    return $accounts
+    return ,$accounts
 }
 
 function Discover-AccountIds {
@@ -288,12 +295,14 @@ function Export-DashboardsForAccount {
     $page     = 1
 
     do {
-        $cursorArg = if ($cursor) { ", cursor: `"$cursor`"" } else { "" }
+        # The cursor belongs on `results`, not on `entitySearch`: on `entitySearch`
+        # the loop stopped after the first 200 (bash CHANGELOG v1.3.5).
+        $cursorArg = if ($cursor) { "(cursor: `"$cursor`")" } else { "" }
         $query = @"
 {
   actor {
-    entitySearch(query: "type = 'DASHBOARD' AND accountId = $AccountId"$cursorArg) {
-      results {
+    entitySearch(query: "type = 'DASHBOARD' AND accountId = $AccountId") {
+      results$cursorArg {
         entities { ... on DashboardEntityOutline { guid } }
         nextCursor
       }
@@ -302,12 +311,16 @@ function Export-DashboardsForAccount {
 }
 "@
         $response   = Invoke-NerdGraph $query
-        $results    = if ($response) { $response.data.actor.entitySearch.results } else { $null }
-        $pageGuids  = if ($results)  { @($results.entities | Where-Object { $_.guid } | ForEach-Object { $_.guid }) } else { @() }
-        $cursor     = if ($results)  { $results.nextCursor } else { $null }
+        if (-not $response) { Log-Error "  [Account $AccountId] Dashboard search page $page failed — export is INCOMPLETE" }
+        # Get-JsonPath + @(): an if-statement assignment unrolls the array, so 0
+        # GUIDs gave $null and StrictMode threw on .Count (as for workloads).
+        $results    = Get-JsonPath $response 'data.actor.entitySearch.results'
+        $pageGuids  = @(@(Get-JsonPath $results 'entities') |
+            ForEach-Object { Get-JsonPath $_ 'guid' } | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $cursor     = Get-JsonPath $results 'nextCursor'
 
         Log-Debug "    Page ${page}: $($pageGuids.Count) dashboard GUIDs"
-        $allGuids = Merge-Arrays $allGuids $pageGuids
+        $allGuids = @(Merge-Arrays $allGuids $pageGuids)
         $page++
         Start-Sleep -Milliseconds $ApiDelayMs
     } while ($cursor)
@@ -381,17 +394,15 @@ variables {
             if ($retriedWithout) { $wantVariables = $true }
             Log-Error "  [Account $AccountId] Dashboard detail batch $batchNum failed after retries — export is INCOMPLETE"
         }
-        $batchEntities  = if ($detailResponse) {
-            @($detailResponse.data.actor.entities | Where-Object { $_ -and $_.guid })
-        } else { @() }
+        $batchEntities  = @(@(Get-JsonPath $detailResponse 'data.actor.entities') | Where-Object { Get-JsonPath $_ 'guid' })
         Log-Debug "    Batch ${batchNum}: fetched $($batchEntities.Count) dashboard details"
-        $allEntities = Merge-Arrays $allEntities $batchEntities
+        $allEntities = @(Merge-Arrays $allEntities $batchEntities)
         $start += $EntityFetchBatch
         $batchNum++
         Start-Sleep -Milliseconds $ApiDelayMs
     }
 
-    Save-Json -Data $allEntities -Path (Join-Path $outDir "dashboards.json")
+    Save-Json -Data $allEntities -Path (Join-Path $outDir "dashboards.json") -AsArray
     Log-Ok "  [Account $AccountId] Exported $($allEntities.Count) dashboards"
 }
 
@@ -427,13 +438,15 @@ function Export-AlertsForAccount {
 "@
         $response   = Invoke-NerdGraph $query
         $ps         = if ($response) { $response.data.actor.account.alerts.policiesSearch } else { $null }
-        $items      = if ($ps)       { @($ps.policies) } else { @() }
+        $items      = @(Get-JsonPath $ps 'policies')
         $cursor     = if ($ps)       { $ps.nextCursor } else { $null }
-        $allPolicies = Merge-Arrays $allPolicies $items
+        # @() keeps it an array: Merge-Arrays unrolls 0 items to $null and 1 to a
+        # bare object (issue #14), as for dashboards and monitors.
+        $allPolicies = @(Merge-Arrays $allPolicies $items)
         Start-Sleep -Milliseconds $ApiDelayMs
     } while ($cursor)
 
-    Save-Json -Data $allPolicies -Path (Join-Path $outDir "policies.json")
+    Save-Json -Data $allPolicies -Path (Join-Path $outDir "policies.json") -AsArray
     Log-Ok "  [Account $AccountId] Exported $($allPolicies.Count) alert policies"
 
     # --- NRQL Conditions ---
@@ -468,34 +481,42 @@ function Export-AlertsForAccount {
 "@
         $response    = Invoke-NerdGraph $query
         $ns          = if ($response) { $response.data.actor.account.alerts.nrqlConditionsSearch } else { $null }
-        $items       = if ($ns)       { @($ns.nrqlConditions) } else { @() }
+        $items       = @(Get-JsonPath $ns 'nrqlConditions')
         $cursor      = if ($ns)       { $ns.nextCursor } else { $null }
-        $allConditions = Merge-Arrays $allConditions $items
+        $allConditions = @(Merge-Arrays $allConditions $items)
         Start-Sleep -Milliseconds $ApiDelayMs
     } while ($cursor)
 
-    Save-Json -Data $allConditions -Path (Join-Path $outDir "nrql_conditions.json")
+    Save-Json -Data $allConditions -Path (Join-Path $outDir "nrql_conditions.json") -AsArray
     Log-Ok "  [Account $AccountId] Exported $($allConditions.Count) NRQL alert conditions"
 
     # --- Notification Channels ---
     Log-Info "  [Account $AccountId] Exporting notification channels..."
-    $query = @"
-{
-  actor {
-    account(id: $AccountId) {
-      aiNotifications {
-        destinations { entities { id name type status isUserAuthenticated properties { key value } } }
-        channels { entities { id name type destinationId product status } }
-      }
+    # Destinations and channels are separate connections, each paged on its own
+    # cursor (v1.0.9 and earlier read page 1 only).
+    $fieldsByConn = @{
+        destinations = 'id name type status isUserAuthenticated properties { key value }'
+        channels     = 'id name type destinationId product status'
     }
-  }
-}
-"@
-    $response = Invoke-NerdGraph $query
-    $notif    = if ($response) { $response.data.actor.account.aiNotifications } else { $null }
-    $channels = @{
-        destinations = if ($notif) { @($notif.destinations.entities) } else { @() }
-        channels     = if ($notif) { @($notif.channels.entities) } else { @() }
+    $channels = @{}
+    foreach ($conn in @('destinations', 'channels')) {
+        $cursor = $null
+        $all    = @()
+        do {
+            $connArgs = if ($cursor) { "(cursor: `"$cursor`")" } else { "" }
+            $query = "{ actor { account(id: $AccountId) { aiNotifications { $conn$connArgs { nextCursor entities { $($fieldsByConn[$conn]) } } } } } }"
+            $response = Invoke-NerdGraph $query
+            $connPage = Get-JsonPath $response "data.actor.account.aiNotifications.$conn"
+            if (-not $connPage) {
+                if ($cursor) { Log-Error "  [Account $AccountId] $conn page failed — export is INCOMPLETE" }
+                break
+            }
+            # @() keeps it an array for 0 or 1 items (issue #14).
+            $all    = @(Merge-Arrays $all @(Get-JsonPath $connPage 'entities'))
+            $cursor = Get-JsonPath $connPage 'nextCursor'
+            if ($cursor) { Start-Sleep -Milliseconds $ApiDelayMs }
+        } while ($cursor)
+        $channels[$conn] = @($all)
     }
     Save-Json -Data $channels -Path (Join-Path $outDir "notification_channels.json")
     Log-Ok "  [Account $AccountId] Exported $($channels.destinations.Count) destinations, $($channels.channels.Count) channels"
@@ -517,12 +538,14 @@ function Export-SyntheticsForAccount {
     $page     = 1
 
     do {
-        $cursorArg = if ($cursor) { ", cursor: `"$cursor`"" } else { "" }
+        # The cursor belongs on `results`, not on `entitySearch`: on `entitySearch`
+        # the loop stopped after the first 200 (bash CHANGELOG v1.3.5).
+        $cursorArg = if ($cursor) { "(cursor: `"$cursor`")" } else { "" }
         $query = @"
 {
   actor {
-    entitySearch(query: "type = 'MONITOR' AND accountId = $AccountId"$cursorArg) {
-      results {
+    entitySearch(query: "type = 'MONITOR' AND accountId = $AccountId") {
+      results$cursorArg {
         entities { ... on SyntheticMonitorEntityOutline { guid } }
         nextCursor
       }
@@ -531,11 +554,14 @@ function Export-SyntheticsForAccount {
 }
 "@
         $response  = Invoke-NerdGraph $query
-        $results   = if ($response) { $response.data.actor.entitySearch.results } else { $null }
-        $pageGuids = if ($results)  { @($results.entities | Where-Object { $_.guid } | ForEach-Object { $_.guid }) } else { @() }
-        $cursor    = if ($results)  { $results.nextCursor } else { $null }
+        if (-not $response) { Log-Error "  [Account $AccountId] Monitor search page $page failed — export is INCOMPLETE" }
+        # Get-JsonPath + @(): see Export-DashboardsForAccount.
+        $results   = Get-JsonPath $response 'data.actor.entitySearch.results'
+        $pageGuids = @(@(Get-JsonPath $results 'entities') |
+            ForEach-Object { Get-JsonPath $_ 'guid' } | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $cursor    = Get-JsonPath $results 'nextCursor'
         Log-Debug "    Page ${page}: $($pageGuids.Count) monitor GUIDs"
-        $allGuids = Merge-Arrays $allGuids $pageGuids
+        $allGuids = @(Merge-Arrays $allGuids $pageGuids)
         $page++
         Start-Sleep -Milliseconds $ApiDelayMs
     } while ($cursor)
@@ -562,17 +588,36 @@ function Export-SyntheticsForAccount {
 }
 "@
         $detailResponse = Invoke-NerdGraph $detailQuery
-        $batchItems     = if ($detailResponse) {
-            @($detailResponse.data.actor.entities | Where-Object { $_ -and $_.guid })
-        } else { @() }
+        $batchItems     = @(@(Get-JsonPath $detailResponse 'data.actor.entities') | Where-Object { Get-JsonPath $_ 'guid' })
+        if (-not $detailResponse) { Log-Error "  [Account $AccountId] Monitor detail batch $batchNum failed — export is INCOMPLETE" }
         Log-Debug "    Batch ${batchNum}: fetched $($batchItems.Count) monitor details"
-        $allMonitors = Merge-Arrays $allMonitors $batchItems
+        $allMonitors = @(Merge-Arrays $allMonitors $batchItems)
         $start += $EntityFetchBatch
         $batchNum++
         Start-Sleep -Milliseconds $ApiDelayMs
     }
 
-    Save-Json -Data $allMonitors -Path (Join-Path $outDir "monitors.json")
+    # NerdGraph has no locations field on SyntheticMonitorEntity: a monitor's run
+    # locations are only in its `publicLocation` and `privateLocation` tags. Lift
+    # them into `locations: [{label, type}]`, public first, as bash does (v1.3.4,
+    # `type` since v1.3.6). The converter reads `.label`; `type` tells it a
+    # private location needs a Dynatrace private location the customer picks.
+    # -AsArray: a single monitor would otherwise be written as `{...}`.
+    foreach ($m in $allMonitors) {
+        $tags = @(Get-JsonPath $m 'tags')
+        $locs = [System.Collections.Generic.List[object]]::new()
+        foreach ($kind in @('public', 'private')) {
+            foreach ($t in $tags) {
+                if ((Get-JsonPath $t 'key') -ne "${kind}Location") { continue }
+                foreach ($v in @(Get-JsonPath $t 'values')) {
+                    if ($null -ne $v) { $locs.Add([pscustomobject]@{ label = [string]$v; type = $kind }) }
+                }
+            }
+        }
+        $m | Add-Member -Force -NotePropertyName locations -NotePropertyValue $locs.ToArray()
+    }
+
+    Save-Json -Data $allMonitors -Path (Join-Path $outDir "monitors.json") -AsArray
     Log-Ok "  [Account $AccountId] Exported $($allMonitors.Count) synthetic monitors"
 }
 
@@ -592,12 +637,14 @@ function Export-WorkloadsForAccount {
     $page     = 1
 
     do {
-        $cursorArg = if ($cursor) { ", cursor: `"$cursor`"" } else { "" }
+        # The cursor belongs on `results`, not on `entitySearch`: on `entitySearch`
+        # the loop stopped after the first 200 (bash CHANGELOG v1.3.5).
+        $cursorArg = if ($cursor) { "(cursor: `"$cursor`")" } else { "" }
         $query = @"
 {
   actor {
-    entitySearch(query: "type = 'WORKLOAD' AND accountId = $AccountId"$cursorArg) {
-      results {
+    entitySearch(query: "type = 'WORKLOAD' AND accountId = $AccountId") {
+      results$cursorArg {
         entities { ... on WorkloadEntityOutline { guid } }
         nextCursor
       }
@@ -606,6 +653,7 @@ function Export-WorkloadsForAccount {
 }
 "@
         $response  = Invoke-NerdGraph $query
+        if (-not $response) { Log-Error "  [Account $AccountId] Workload search page $page failed — export is INCOMPLETE" }
         # Get-JsonPath + @() instead of `$x = if (...) { @(...) }`: an if-statement
         # assignment unrolls the array, so 0 or 1 GUIDs left a $null or a bare
         # string, and StrictMode threw on .Count below.
@@ -684,8 +732,8 @@ guid description
         $wlGuids     = @($allWorkloads | ForEach-Object { [string]$_.guid } | Where-Object { $_ })
         $collections = @()
         $defsFailed  = 0
-        for ($s0 = 0; $s0 -lt $wlGuids.Count; $s0 += $EntityFetchBatch) {
-            $batch   = @($wlGuids[$s0..([Math]::Min($s0 + $EntityFetchBatch - 1, $wlGuids.Count - 1))])
+        for ($s0 = 0; $s0 -lt $wlGuids.Count; $s0 += $WorkloadDefBatch) {
+            $batch   = @($wlGuids[$s0..([Math]::Min($s0 + $WorkloadDefBatch - 1, $wlGuids.Count - 1))])
             $aliased = for ($i = 0; $i -lt $batch.Count; $i++) { "w${i}: collection(guid: `"$($batch[$i])`") { $collSel }" }
             $defsResponse = Invoke-NerdGraph "{ actor { account(id: $AccountId) { workload { $($aliased -join "`n") } } } }"
             $wlNode = if ($defsResponse) { Get-JsonPath $defsResponse 'data.actor.account.workload' } else { $null }
@@ -874,8 +922,8 @@ function Export-Users {
 
     if (-not $orgId) {
         Log-Warn "Could not discover organization ID — skipping RBAC export"
-        Save-Json -Data @() -Path (Join-Path $rbacDir "users.json")
-        Save-Json -Data @() -Path (Join-Path $rbacDir "groups.json")
+        Save-Json -Data @() -Path (Join-Path $rbacDir "users.json") -AsArray
+        Save-Json -Data @() -Path (Join-Path $rbacDir "groups.json") -AsArray
         return
     }
     Log-Debug "  Organization ID: $orgId"
@@ -891,9 +939,10 @@ function Export-Users {
 }
 "@
     $domainsResponse = Invoke-NerdGraph $domainsQuery
-    $domainIds       = if ($domainsResponse) {
-        @($domainsResponse.data.customerAdministration.authenticationDomains.items | ForEach-Object { $_.id })
-    } else { @() }
+    # @() outside: inside an if-statement one domain unrolled to a bare string and
+    # StrictMode threw on .Count below (issue #14).
+    $domainIds       = @(Get-JsonPath $domainsResponse 'data.customerAdministration.authenticationDomains.items' |
+        ForEach-Object { $_.id })
     Log-Debug "  Found $($domainIds.Count) authentication domain(s)"
 
     # Users per domain
@@ -914,14 +963,14 @@ function Export-Users {
 "@
             $response  = Invoke-NerdGraph $query
             $ud        = if ($response) { $response.data.customerAdministration.users } else { $null }
-            $items     = if ($ud)       { @($ud.items) } else { @() }
+            $items     = @(Get-JsonPath $ud 'items')
             $cursor    = if ($ud)       { $ud.nextCursor } else { $null }
-            $allUsers  = Merge-Arrays $allUsers $items
+            $allUsers  = @(Merge-Arrays $allUsers $items)
             Start-Sleep -Milliseconds $ApiDelayMs
         } while ($cursor)
     }
 
-    Save-Json -Data $allUsers -Path (Join-Path $rbacDir "users.json")
+    Save-Json -Data $allUsers -Path (Join-Path $rbacDir "users.json") -AsArray
     Log-Ok "  Exported $($allUsers.Count) users"
 
     # Groups
@@ -942,13 +991,13 @@ function Export-Users {
 "@
         $response = Invoke-NerdGraph $query
         $gd       = if ($response) { $response.data.customerAdministration.groups } else { $null }
-        $items    = if ($gd)       { @($gd.items) } else { @() }
+        $items    = @(Get-JsonPath $gd 'items')
         $cursor   = if ($gd)       { $gd.nextCursor } else { $null }
-        $allGroups = Merge-Arrays $allGroups $items
+        $allGroups = @(Merge-Arrays $allGroups $items)
         Start-Sleep -Milliseconds $ApiDelayMs
     } while ($cursor)
 
-    Save-Json -Data $allGroups -Path (Join-Path $rbacDir "groups.json")
+    Save-Json -Data $allGroups -Path (Join-Path $rbacDir "groups.json") -AsArray
     Log-Ok "  Exported $($allGroups.Count) groups"
 }
 
@@ -968,8 +1017,9 @@ function Invoke-NrqlQuery {
 }
 "@
     $response = Invoke-NerdGraph $query
-    $results  = if ($response) { $response.data.actor.account.nrql.results } else { @() }
-    Save-Json -Data $results -Path $OutputFile
+    # NRQL results are always a list; @() + -AsArray keeps 0 or 1 rows an array (issue #14).
+    $results  = @(Get-JsonPath $response 'data.actor.account.nrql.results')
+    Save-Json -Data $results -Path $OutputFile -AsArray
 }
 
 function Generate-AnalyticsForAccount {

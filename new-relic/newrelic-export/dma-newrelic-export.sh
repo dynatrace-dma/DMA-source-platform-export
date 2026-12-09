@@ -11,7 +11,7 @@ fi
 #
 #  DMA New Relic Export Script
 #
-#  Version: v1.3.10           Released: 2026-11-14
+#  Version: v1.4.3            Released: 2026-12-08
 #
 #  (This line and the SCRIPT_VERSION constant are checked against each other at
 #   startup — if they ever disagree the script says so on stderr. The banner
@@ -29,6 +29,14 @@ fi
 #  destinations, alert muting rules, NRQL drop rules, log parsing rules,
 #  lookup tables, events-to-metrics rules, and entity tags. These land in
 #  account_<id>/supplemental/ inside the same single tarball + manifest.
+#
+#  As of v1.4.0 --alerts also captures non-NRQL conditions (as their NRQL
+#  translation), compound conditions and legacy REST alert channels;
+#  --synthetics also captures step-monitor steps, private locations, secure
+#  credential names and monitor downtimes (scripted monitors' script text
+#  only with --synthetic-scripts); and 5 more supplemental
+#  types: log data-partition rules, log obfuscation, pipeline cloud rules,
+#  key transactions and browser applications (13 in all).
 #
 ################################################################################
 #
@@ -101,7 +109,7 @@ set -o pipefail  # Fail on pipe errors (not set -e — we handle errors graceful
 # SCRIPT CONFIGURATION
 # =============================================================================
 
-readonly SCRIPT_VERSION="1.3.10"
+readonly SCRIPT_VERSION="1.4.3"
 
 # Banner/constant drift guard. The header comment is what a human reads when
 # they open this file, so it must not silently disagree with what actually runs
@@ -127,6 +135,11 @@ readonly API_RETRY_COUNT=3
 readonly API_DELAY="0.05"
 # NerdGraph actor.entities(guids:) accepts up to 25 GUIDs per call
 readonly ENTITY_FETCH_BATCH=25
+# Workload definitions per batch query. One workload's selection costs 36
+# NerdGraph fields (plus 3 for the query root) and NerdGraph rejects a query
+# over 225 fields as "too complex", so a batch of 25 always failed above 6
+# workloads (issue #17). 5 workloads = 183 fields.
+readonly WORKLOAD_DEF_BATCH=5
 
 # =============================================================================
 # ANSI COLOR CODES
@@ -160,6 +173,10 @@ LOG_FILE="/dev/null"
 EXPORT_DASHBOARDS=false
 EXPORT_ALERTS=false
 EXPORT_SYNTHETICS=false
+# Scripted monitors' script text can hold hard-coded URLs, user names or other
+# customer detail, so it is exported only on request (--synthetic-scripts).
+# It is not part of --all. Step monitors' steps export with --synthetics.
+EXPORT_SYNTHETIC_SCRIPTS=false
 EXPORT_WORKLOADS=false
 EXPORT_SERVICE_LEVELS=false
 INCLUDE_RBAC=false
@@ -181,7 +198,12 @@ EXPORT_LOG_CONFIGS=false
 EXPORT_LOOKUP_TABLES=false
 EXPORT_EVENTS_TO_METRICS=false
 EXPORT_ENTITY_TAGS=false
-
+# v1.4.0 export-breadth supplemental types (same opt-in rules as above).
+EXPORT_DATA_PARTITIONS=false
+EXPORT_LOG_OBFUSCATION=false
+EXPORT_PIPELINE_CLOUD_RULES=false
+EXPORT_KEY_TRANSACTIONS=false
+EXPORT_BROWSER_APPS=false
 # entitySearch tag filter for export_entity_tags (ported from supplemental).
 ENTITY_TAG_KEY="team"
 ENTITY_TAG_VALUE="migration"
@@ -456,7 +478,13 @@ nerdgraph_query_vars() {
 account_scoped_query() {
     local account_id="$1"
     local body="$2"
-    echo "query (\$id: Int!) { actor { account(id: \$id) { $body } } }"
+    # \$cursor is declared only when the body uses it: GraphQL rejects an
+    # unused declared variable.
+    if [[ "$body" == *'$cursor'* ]]; then
+        echo "query (\$id: Int!, \$cursor: String) { actor { account(id: \$id) { $body } } }"
+    else
+        echo "query (\$id: Int!) { actor { account(id: \$id) { $body } } }"
+    fi
 }
 
 # Merge a JSON array ($2) into an existing array ($1) and print the result
@@ -787,39 +815,30 @@ GRAPHQL
     # --- Notification Channels ---
     log_info "  [Account $account_id] Exporting notification channels..."
 
-    local query
-    query=$(cat <<GRAPHQL
-{
-  actor {
-    account(id: ${account_id}) {
-      aiNotifications {
-        destinations {
-          entities { id name type status isUserAuthenticated
-            properties { key value }
-          }
-        }
-        channels {
-          entities { id name type destinationId product status }
-        }
-      }
-    }
-  }
-}
-GRAPHQL
-)
-    local response
-    response=$(nerdgraph_query "$query")
-
-    echo "$response" | jq '{
-      destinations: (.data.actor.account.aiNotifications.destinations.entities // []),
-      channels:     (.data.actor.account.aiNotifications.channels.entities // [])
-    }' > "$out_dir/notification_channels.json" 2>/dev/null \
+    # Two connections, each paged on its own cursor (1.4.2 and earlier read page 1 only).
+    local vars dests chans
+    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
+    dests=$(paged_connection 'query ($id: Int!, $cursor: String) { actor { account(id: $id) {
+        aiNotifications { destinations(cursor: $cursor) { nextCursor
+          entities { id name type status isUserAuthenticated properties { key value } } } } } } }' \
+        "$vars" '.data.actor.account.aiNotifications.destinations' entities "[Account $account_id] destinations")
+    chans=$(paged_connection 'query ($id: Int!, $cursor: String) { actor { account(id: $id) {
+        aiNotifications { channels(cursor: $cursor) { nextCursor
+          entities { id name type destinationId product status } } } } } }' \
+        "$vars" '.data.actor.account.aiNotifications.channels' entities "[Account $account_id] channels")
+    printf '%s\n%s\n' "$dests" "$chans" \
+        | jq -s '{destinations: (.[0].entities // []), channels: (.[1].entities // [])}' \
+        > "$out_dir/notification_channels.json" 2>/dev/null \
         || echo '{"destinations":[],"channels":[]}' > "$out_dir/notification_channels.json"
 
     local dest_count channel_count
     dest_count=$(jq '.destinations | length' "$out_dir/notification_channels.json" 2>/dev/null || echo 0)
     channel_count=$(jq '.channels | length' "$out_dir/notification_channels.json" 2>/dev/null || echo 0)
     log_ok "  [Account $account_id] Exported $dest_count destinations, $channel_count channels"
+    # v1.4.0 export breadth — see the EXPORT BREADTH section.
+    export_translated_conditions "$account_id" "$out_dir"
+    export_compound_conditions   "$account_id" "$out_dir"
+    export_legacy_channels       "$account_id" "$out_dir"
 }
 
 # =============================================================================
@@ -952,6 +971,11 @@ GRAPHQL
     local total
     total=$(count_json_array_file "$out_dir/monitors.json")
     log_ok "  [Account $account_id] Exported $total synthetic monitors"
+    # v1.4.0 export breadth — see the EXPORT BREADTH section.
+    export_monitor_content    "$account_id" "$out_dir"
+    export_private_locations  "$account_id" "$out_dir"
+    export_secure_credentials "$account_id" "$out_dir"
+    export_monitor_downtimes  "$account_id" "$out_dir"
 }
 
 # =============================================================================
@@ -1092,7 +1116,7 @@ GRAPHQL
         batch_num=1
         while [[ $start -lt $guid_count ]]; do
             local batch_guids
-            batch_guids=$(echo "$all_guids" | jq -r ".[${start}:$((start + ENTITY_FETCH_BATCH))][]" 2>/dev/null)
+            batch_guids=$(echo "$all_guids" | jq -r ".[${start}:$((start + WORKLOAD_DEF_BATCH))][]" 2>/dev/null)
 
             local aliased="" i=0 g
             while IFS= read -r g; do
@@ -1121,7 +1145,7 @@ GRAPHQL
                 done <<< "$batch_guids"
             fi
 
-            start=$((start + ENTITY_FETCH_BATCH))
+            start=$((start + WORKLOAD_DEF_BATCH))
             batch_num=$((batch_num + 1))
             sleep "$API_DELAY"
         done
@@ -1310,7 +1334,7 @@ export_ai_workflows() {
     local query
     query=$(account_scoped_query "$account_id" '
         aiWorkflows {
-            workflows(filters: {}) {
+            workflows(filters: {}, cursor: $cursor) {
                 entities {
                     id
                     name
@@ -1349,8 +1373,7 @@ export_ai_workflows() {
     ')
     local vars
     vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.aiWorkflows.workflows' \
+    paged_connection "$query" "$vars" '.data.actor.account.aiWorkflows.workflows' entities aiWorkflows \
         > "$outdir/aiWorkflows.json"
     local count
     count=$(jq '.totalCount // (.entities | length) // 0' "$outdir/aiWorkflows.json")
@@ -1363,7 +1386,7 @@ export_ai_destinations() {
     local query
     query=$(account_scoped_query "$account_id" '
         aiNotifications {
-            destinations(filters: {}) {
+            destinations(filters: {}, cursor: $cursor) {
                 entities {
                     id
                     name
@@ -1386,8 +1409,7 @@ export_ai_destinations() {
     ')
     local vars
     vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.aiNotifications.destinations' \
+    paged_connection "$query" "$vars" '.data.actor.account.aiNotifications.destinations' entities destinations \
         > "$outdir/aiNotificationsDestinations.json"
     local count
     count=$(jq '.totalCount // (.entities | length) // 0' "$outdir/aiNotificationsDestinations.json")
@@ -1560,10 +1582,10 @@ export_entity_tags() {
     # entitySearch uses a query string. Two clauses: accountId scope + tag match.
     local search_query="tags.${ENTITY_TAG_KEY} = '${ENTITY_TAG_VALUE}' AND accountId = ${account_id}"
     local query='
-        query ($searchQuery: String!) {
+        query ($searchQuery: String!, $cursor: String) {
             actor {
                 entitySearch(query: $searchQuery) {
-                    results {
+                    results(cursor: $cursor) {
                         entities {
                             guid
                             name
@@ -1584,12 +1606,491 @@ export_entity_tags() {
     '
     local vars
     vars=$(jq -nc --arg sq "$search_query" '{searchQuery: $sq}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.entitySearch' \
+    # Paged on results; count is the merged total (same shape as before:
+    # {results: {entities, nextCursor}, count}).
+    paged_connection "$query" "$vars" '.data.actor.entitySearch.results' entities entityTags \
+        | jq '{results: ., count: (.entities | length)}' \
         > "$outdir/entityTags.json"
     local count
     count=$(jq '.count // (.results.entities | length) // 0' "$outdir/entityTags.json" 2>/dev/null || echo 0)
     log_ok "    tagged entities: ${count}"
+}
+# =============================================================================
+# EXPORT BREADTH (v1.4.0)
+# =============================================================================
+# Object types the 1.3.x export did not capture:
+#   alerts/      translated_conditions.json  APM, Browser, Mobile, Infrastructure,
+#                                            Synthetics and multi-location conditions
+#                compound_conditions.json    compound (multi-condition) alerts
+#                legacy_channels.json        REST v2 alert channels (redacted)
+#   synthetics/  monitors.json               + steps (step monitors), script (scripted,
+#                                            only with --synthetic-scripts)
+#                private_locations.json      private minion locations (no keys)
+#                secure_credentials.json     names and descriptions only (no values)
+#                downtimes.json              monitor downtimes + the monitors they cover
+#   supplemental/ logDataPartitionRules.json, logObfuscation.json,
+#                pipelineCloudRules.json, keyTransactions.json,
+#                browserApplications.json
+#
+# Every query below was run against a live test account on 2026-11-18, except
+# where a comment says it is schema-only. Nothing here reads a secret value:
+# secure-credential values and private-location keys are never requested, and
+# legacy channel configuration is redacted before it is written.
+
+# Run an entitySearch across every page and print a JSON array of
+# {guid, name, type, domain, accountId, tags}. $1 = entity search query string.
+# On a failed page, prints what was collected so far and returns 1.
+entity_search_all() {
+    local search="$1" cursor="null" all="[]" page=1
+    local query='query ($q: String!, $cursor: String) { actor { entitySearch(query: $q) {
+        results(cursor: $cursor) { nextCursor entities { guid name type domain accountId tags { key values } } } } } }'
+    while true; do
+        local vars response
+        vars=$(jq -nc --arg q "$search" --argjson c "$cursor" '{q: $q, cursor: $c}')
+        if ! response=$(nerdgraph_query_vars "$query" "$vars"); then
+            log_error "    entitySearch failed (page $page): $search"
+            echo "$all"
+            return 1
+        fi
+        all=$(json_merge_arrays "$all" "$(echo "$response" | jq '.data.actor.entitySearch.results.entities // []' 2>/dev/null || echo '[]')")
+        cursor=$(echo "$response" | jq '.data.actor.entitySearch.results.nextCursor // null' 2>/dev/null || echo null)
+        [[ "$cursor" == "null" ]] && break
+        page=$((page + 1))
+        sleep "$API_DELAY"
+    done
+    echo "$all"
+}
+
+# Fetch full entities for a JSON array of GUIDs, $ENTITY_FETCH_BATCH per call.
+# $1 = GUID array, $2 = selection inside actor.entities(guids:). Prints a JSON
+# array of the non-null results; returns 1 if any batch failed.
+entity_details_batched() {
+    local guids="$1" selection="$2" all="[]" failed=0 start=0 count
+    count=$(echo "$guids" | jq 'length' 2>/dev/null || echo 0)
+    local query="query (\$guids: [EntityGuid]!) { actor { entities(guids: \$guids) { ${selection} } } }"
+    while [[ $start -lt $count ]]; do
+        local vars response
+        vars=$(echo "$guids" | jq -c "{guids: .[${start}:$((start + ENTITY_FETCH_BATCH))]}")
+        if response=$(nerdgraph_query_vars "$query" "$vars"); then
+            all=$(json_merge_arrays "$all" "$(echo "$response" | jq '[.data.actor.entities[]? | select(. != null and .guid != null)]' 2>/dev/null || echo '[]')")
+        else
+            failed=1
+        fi
+        start=$((start + ENTITY_FETCH_BATCH))
+        sleep "$API_DELAY"
+    done
+    echo "$all"
+    return $failed
+}
+
+# Page through an account-scoped result set that takes `cursor:` and returns
+# `nextCursor`. $1 = account id, $2 = query using $id and $cursor, $3 = jq path
+# to the result set, $4 = the field holding the items. Prints all items; on a
+# failed page, prints what was collected so far and returns 1.
+paged_account_list() {
+    local account_id="$1" query="$2" path="$3" field="$4" cursor="null" all="[]" page=1
+    while true; do
+        local vars response
+        vars=$(jq -nc --argjson id "$account_id" --argjson c "$cursor" '{id: $id, cursor: $c}')
+        if ! response=$(nerdgraph_query_vars "$query" "$vars"); then
+            log_error "  [Account $account_id] ${field} query failed (page $page) — export is INCOMPLETE"
+            echo "$all"
+            return 1
+        fi
+        all=$(json_merge_arrays "$all" "$(echo "$response" | jq "${path}.${field} // []" 2>/dev/null || echo '[]')")
+        cursor=$(echo "$response" | jq "${path}.nextCursor // null" 2>/dev/null || echo null)
+        [[ "$cursor" == "null" ]] && break
+        page=$((page + 1))
+        sleep "$API_DELAY"
+    done
+    echo "$all"
+}
+
+# Follow nextCursor on one NerdGraph connection (an object holding a list and
+# nextCursor). $1 query — must declare `$cursor: String` and pass it to the
+# connection; $2 base variables JSON; $3 jq path to the connection object;
+# $4 list field (default entities); $5 label for logs. Prints the connection
+# with every page's items in $4, nextCursor null, other fields (totalCount…)
+# from the first page — so files keep the single-page shape they always had.
+# A failed page keeps what was fetched and logs "export is INCOMPLETE".
+paged_connection() {
+    local query="$1" base_vars="$2" path="$3" field="${4:-entities}" label="${5:-$3}"
+    local cursor="null" all="[]" first="" page=1 response vars conn
+    while true; do
+        vars=$(jq -nc --argjson b "$base_vars" --argjson c "$cursor" '$b + {cursor: $c}')
+        if ! response=$(nerdgraph_query_vars "$query" "$vars"); then
+            log_error "    ${label} query failed (page $page) — export is INCOMPLETE"
+            break
+        fi
+        conn=$(echo "$response" | jq -c "${path} // {}" 2>/dev/null || echo '{}')
+        [[ -z "$first" ]] && first="$conn"
+        all=$(json_merge_arrays "$all" "$(echo "$conn" | jq -c --arg f "$field" '.[$f] // []')")
+        cursor=$(echo "$conn" | jq '.nextCursor // null' 2>/dev/null || echo null)
+        [[ "$cursor" == "null" ]] && break
+        page=$((page + 1))
+        sleep "$API_DELAY"
+    done
+    [[ -z "$first" ]] && first='{}'
+    # Both values via stdin — argv is bounded by ARG_MAX (see json_merge_arrays).
+    printf '%s\n%s\n' "$first" "$all" \
+        | jq -s --arg f "$field" '.[0] + {($f): .[1], nextCursor: null}'
+}
+
+# jq helper: first value of tag $k on an entity, or null.
+readonly JQ_TAG_DEF='def tag($k): (first((.tags // [])[] | select(.key == $k) | .values[0]) // null);'
+
+# --- alerts/translated_conditions.json -------------------------------------
+export_translated_conditions() {
+    local account_id="$1" out_dir="$2"
+    log_info "  [Account $account_id] Exporting non-NRQL alert conditions (as NRQL)..."
+    # nrqlConditionsSearch returns NRQL conditions only. APM, Browser, Mobile,
+    # Infrastructure, Synthetics and multi-location conditions never reached
+    # the archive. asNrqlConditionsSearch returns EVERY condition rendered as
+    # an NRQL condition, in the same terms/signal/expiration shape as
+    # nrql_conditions.json, plus `sourceProduct` (APM | BROWSER |
+    # INFRASTRUCTURE | MOBILE | NRQL | SERVERS | SYNTHETICS). The NRQL ones are
+    # already in nrql_conditions.json, so only the rest are kept here.
+    # Verified gaps: infra "host not reporting" comes back with empty `terms`
+    # (its threshold is a silence duration with no NRQL term); and
+    # `compoundConditionIds` is not selectable on the static type, so compound
+    # membership comes from compound_conditions.json instead.
+    local query='query ($id: Int!, $cursor: String) { actor { account(id: $id) { alerts {
+        asNrqlConditionsSearch(cursor: $cursor) { nextCursor totalCount nrqlConditions {
+          id name description enabled policyId type sourceProduct entityGuid runbookUrl
+          titleTemplate violationTimeLimitSeconds createdAt updatedAt
+          nrql { query }
+          terms { threshold thresholdDuration thresholdOccurrences operator priority }
+          signal { aggregationWindow aggregationMethod aggregationDelay aggregationTimer
+                   fillOption fillValue slideBy evaluationDelay }
+          expiration { closeViolationsOnExpiration expirationDuration openViolationOnExpiration }
+        } } } } } }'
+    local all
+    all=$(paged_account_list "$account_id" "$query" '.data.actor.account.alerts.asNrqlConditionsSearch' 'nrqlConditions')
+    echo "$all" | jq '[.[] | select(.sourceProduct != "NRQL")]' > "$out_dir/translated_conditions.json" 2>/dev/null \
+        || echo "[]" > "$out_dir/translated_conditions.json"
+    local by_product
+    by_product=$(jq -r 'group_by(.sourceProduct) | map("\(.[0].sourceProduct) \(length)") | join(", ")' "$out_dir/translated_conditions.json" 2>/dev/null)
+    log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/translated_conditions.json") non-NRQL conditions${by_product:+ ($by_product)}"
+}
+
+# --- alerts/compound_conditions.json ---------------------------------------
+export_compound_conditions() {
+    local account_id="$1" out_dir="$2"
+    log_info "  [Account $account_id] Exporting compound alert conditions..."
+    # componentConditions[].id are NRQL condition ids (in nrql_conditions.json);
+    # triggerExpression refers to them by alias.
+    local query='query ($id: Int!, $cursor: String) { actor { account(id: $id) { alerts {
+        compoundConditions(cursor: $cursor) { nextCursor totalCount items {
+          id name description enabled policyId triggerExpression thresholdDuration
+          facetMatchingBehavior runbookUrl titleTemplate entityGuid
+          componentConditions { alias id }
+        } } } } } }'
+    paged_account_list "$account_id" "$query" '.data.actor.account.alerts.compoundConditions' 'items' \
+        | jq '.' > "$out_dir/compound_conditions.json" 2>/dev/null || echo "[]" > "$out_dir/compound_conditions.json"
+    log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/compound_conditions.json") compound conditions"
+}
+
+# --- alerts/legacy_channels.json -------------------------------------------
+export_legacy_channels() {
+    local account_id="$1" out_dir="$2"
+    log_info "  [Account $account_id] Exporting legacy (REST v2) alert channels..."
+    # Legacy channels — created with the REST API or newrelic_alert_channel and
+    # still notifying for policies never moved to workflows — are not in
+    # NerdGraph (aiNotifications covers destinations/channels only). REST v2
+    # is the only read path, and it is the only REST call in this script.
+    #
+    # Account scope: a REST v2 call with a user key reads the key's own account
+    # and cannot target another. So a channel is written here only when one of
+    # its policy_ids is a policy exported for THIS account (policies.json).
+    # Channels linked to no policy cannot be attributed; they are counted, not
+    # written.
+    #
+    # Credentials: configuration values are redacted except a short allowlist
+    # of non-secret keys; base_url keeps only scheme and host (tokens often
+    # ride in webhook paths, query strings and user:password@ prefixes).
+    local rest_base="https://api.newrelic.com"
+    [[ "$REGION" == "EU" ]] && rest_base="https://api.eu.newrelic.com"
+    local all="[]" page=1 complete=true
+    while [[ $page -le 100 ]]; do
+        local response http_code body items n
+        response=$(curl -s --write-out "\n%{http_code}" -H "Api-Key: $API_KEY" \
+            "${rest_base}/v2/alerts_channels.json?page=${page}" 2>>"$LOG_FILE") || true
+        http_code=$(echo "$response" | tail -1)
+        body=$(echo "$response" | sed '$d')
+        if [[ "$http_code" != "200" ]]; then
+            log_warn "  [Account $account_id] Legacy channels: HTTP $http_code from REST v2 (page $page) — legacy channels incomplete"
+            complete=false
+            break
+        fi
+        items=$(echo "$body" | jq '.channels // []' 2>/dev/null || echo "[]")
+        n=$(echo "$items" | jq 'length' 2>/dev/null || echo 0)
+        [[ "$n" -eq 0 ]] && break
+        all=$(json_merge_arrays "$all" "$items")
+        page=$((page + 1))
+        sleep "$API_DELAY"
+    done
+    local policy_ids
+    policy_ids=$(jq -c '[.[].id | tostring]' "$out_dir/policies.json" 2>/dev/null || echo "[]")
+    printf '%s\n' "$all" | jq --argjson pids "$policy_ids" --argjson complete "$complete" '
+        def host_only: if type == "string"
+            then ((capture("^(?<s>[A-Za-z][A-Za-z0-9+.-]*://)(?:[^/?#@]*@)?(?<h>[^/?#@]+)") | .s + .h) // "***REDACTED***")
+            else "***REDACTED***" end;
+        def keep: ["payload_type", "payload", "include_json_attachment", "channel", "recipients", "teams", "tags", "region"];
+        def policies: ((.links.policy_ids // []) | map(tostring));
+        {
+          complete: $complete,
+          channels: [ .[]
+            | select(policies as $p | ($p - ($p - $pids)) | length > 0)
+            | .configuration = ((.configuration // {}) | with_entries(
+                if .key == "base_url" then .value |= host_only
+                elif (.key as $k | keep | index($k)) != null then .
+                else .value = "***REDACTED***" end)) ],
+          unattributed_channels: ([ .[] | select(policies | length == 0) ] | length),
+          _note: "Legacy REST v2 alert channels linked to this account'"'"'s policies. Configuration values are redacted except non-secret keys; base_url is reduced to scheme and host."
+        }' > "$out_dir/legacy_channels.json" 2>/dev/null \
+        || echo '{"complete":false,"channels":[],"unattributed_channels":0}' > "$out_dir/legacy_channels.json"
+    log_ok "  [Account $account_id] Exported $(jq '.channels | length' "$out_dir/legacy_channels.json" 2>/dev/null || echo 0) legacy channels ($(jq '.unattributed_channels' "$out_dir/legacy_channels.json" 2>/dev/null || echo 0) not linked to any policy)"
+}
+
+# --- synthetics/monitors.json: steps + script --------------------------------
+export_monitor_content() {
+    local account_id="$1" out_dir="$2"
+    # Step monitors' steps and scripted monitors' scripts are not fields of
+    # SyntheticMonitorEntity. They come from actor.account.synthetics.steps /
+    # .script, one monitor per field, so batches use aliases (m0, m1, ...).
+    # A failed batch is retried one monitor at a time.
+    # steps: verified live. script { text }: in the schema, NOT yet verified
+    # against a scripted monitor (the test account has none).
+    # Script text is fetched only with --synthetic-scripts (EXPORT_SYNTHETIC_SCRIPTS).
+    local targets n
+    targets=$(jq -c --argjson scripts "$([[ $EXPORT_SYNTHETIC_SCRIPTS == true ]] && echo true || echo false)" '[.[]
+        | select(.monitorType == "STEP_MONITOR"
+            or ($scripts and (.monitorType == "SCRIPT_API" or .monitorType == "SCRIPT_BROWSER")))
+        | {guid, kind: (if .monitorType == "STEP_MONITOR" then "steps" else "script" end)}]' "$out_dir/monitors.json" 2>/dev/null || echo "[]")
+    n=$(echo "$targets" | jq 'length' 2>/dev/null || echo 0)
+    [[ "$n" -eq 0 ]] && return 0
+    log_info "  [Account $account_id] Fetching steps/scripts for $n monitor(s)..."
+    local select_fn='to_entries | map(if .value.kind == "steps"
+        then "m\(.key): steps(monitorGuid: \"\(.value.guid)\") { ordinal type values }"
+        else "m\(.key): script(monitorGuid: \"\(.value.guid)\") { text }" end) | join("\n")'
+    local merge_fn='.[0] as $c | .[1] as $b | (.[2].data.actor.account.synthetics // {}) as $s
+        | $c + ([$b | to_entries[] | select($s["m\(.key)"] != null) | {key: .value.guid, value: $s["m\(.key)"]}] | from_entries)'
+    local content="{}" failed=0 start=0
+    while [[ $start -lt $n ]]; do
+        local batch sel response
+        batch=$(echo "$targets" | jq -c ".[${start}:$((start + ENTITY_FETCH_BATCH))]")
+        sel=$(echo "$batch" | jq -r "$select_fn")
+        if response=$(nerdgraph_query "{ actor { account(id: ${account_id}) { synthetics { ${sel} } } } }"); then
+            content=$(printf '%s\n%s\n%s\n' "$content" "$batch" "$response" | jq -s "$merge_fn" 2>/dev/null || echo "$content")
+        else
+            log_warn "  [Account $account_id] Steps/scripts batch failed — retrying one monitor at a time"
+            local one
+            while IFS= read -r one; do
+                [[ -z "$one" ]] && continue
+                sleep "$API_DELAY"
+                local single="[${one}]"
+                sel=$(echo "$single" | jq -r "$select_fn")
+                if response=$(nerdgraph_query "{ actor { account(id: ${account_id}) { synthetics { ${sel} } } } }"); then
+                    content=$(printf '%s\n%s\n%s\n' "$content" "$single" "$response" | jq -s "$merge_fn" 2>/dev/null || echo "$content")
+                else
+                    failed=$((failed + 1))
+                fi
+            done <<< "$(echo "$batch" | jq -c '.[]')"
+        fi
+        start=$((start + ENTITY_FETCH_BATCH))
+        sleep "$API_DELAY"
+    done
+    local merged
+    if merged=$(printf '%s\n%s\n' "$(cat "$out_dir/monitors.json")" "$content" | jq -s '
+            .[1] as $c | .[0] | map(
+                if $c[.guid] == null then .
+                elif .monitorType == "STEP_MONITOR" then . + {steps: $c[.guid]}
+                else . + {script: ($c[.guid].text // null)} end)' 2>/dev/null); then
+        echo "$merged" > "$out_dir/monitors.json"
+    fi
+    local got
+    got=$(echo "$content" | jq 'length' 2>/dev/null || echo 0)
+    [[ $failed -gt 0 ]] && log_warn "  [Account $account_id] $failed monitor(s) exported WITHOUT steps/script"
+    log_ok "  [Account $account_id] Added steps/scripts to $got of $n monitor(s)"
+}
+
+# --- synthetics/private_locations.json ---------------------------------------
+export_private_locations() {
+    local account_id="$1" out_dir="$2"
+    # Private locations are SYNTH/PRIVATE_LOCATION entities; locationId,
+    # minionCount, shared and verifiedScriptExecution are tags. The location
+    # key that minions authenticate with is never requested.
+    # (synthetics.privateLocations exists in the schema but does not resolve.)
+    local found
+    found=$(entity_search_all "type = 'PRIVATE_LOCATION' AND accountId = ${account_id}") \
+        || log_warn "  [Account $account_id] Private location search incomplete"
+    printf '%s\n' "$found" | jq "${JQ_TAG_DEF}"' map({guid, name, accountId,
+            locationId: tag("locationId"), minionCount: tag("minionCount"),
+            shared: tag("shared"), verifiedScriptExecution: tag("verifiedScriptExecution"),
+            tags})' > "$out_dir/private_locations.json" 2>/dev/null || echo "[]" > "$out_dir/private_locations.json"
+    log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/private_locations.json") private locations"
+}
+
+# --- synthetics/secure_credentials.json --------------------------------------
+export_secure_credentials() {
+    local account_id="$1" out_dir="$2"
+    # Names and descriptions only: monitors reference credentials by name
+    # ($secure.NAME), so the target needs the same names. Values cannot be read
+    # through any API and are never requested.
+    local found guids details
+    found=$(entity_search_all "type = 'SECURE_CRED' AND accountId = ${account_id}") \
+        || log_warn "  [Account $account_id] Secure credential search incomplete"
+    guids=$(echo "$found" | jq -c '[.[].guid]')
+    details=$(entity_details_batched "$guids" 'guid name accountId ... on SecureCredentialEntity { secureCredentialId description updatedAt }') \
+        || log_warn "  [Account $account_id] Secure credential details incomplete"
+    printf '%s\n' "$details" | jq 'map({guid, name, accountId, secureCredentialId, description, updatedAt})' \
+        > "$out_dir/secure_credentials.json" 2>/dev/null || echo "[]" > "$out_dir/secure_credentials.json"
+    log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/secure_credentials.json") secure credential names"
+}
+
+# --- synthetics/downtimes.json ---------------------------------------------
+export_monitor_downtimes() {
+    local account_id="$1" out_dir="$2"
+    # Monitor downtimes are SYNTH/MONITOR_DOWNTIME entities. The schedule is in
+    # tags (type, weekDay, startTime, endTime, timezone — verified for WEEKLY;
+    # ONCE/DAILY/MONTHLY carry other keys, so the raw tags are kept too). The
+    # covered monitors are MANAGES relationships (downtime → monitor).
+    local found guids details
+    found=$(entity_search_all "type = 'MONITOR_DOWNTIME' AND accountId = ${account_id}") \
+        || log_warn "  [Account $account_id] Monitor downtime search incomplete"
+    guids=$(echo "$found" | jq -c '[.[].guid]')
+    details=$(entity_details_batched "$guids" 'guid name accountId tags { key values }
+        relatedEntities(filter: { relationshipTypes: { include: [MANAGES] } }) {
+          results { source { guid } target { guid } } }') \
+        || log_warn "  [Account $account_id] Monitor downtime details incomplete"
+    printf '%s\n' "$details" | jq "${JQ_TAG_DEF}"' map(.guid as $g | {guid, name, accountId,
+            type: tag("type"), weekDay: tag("weekDay"), startTime: tag("startTime"),
+            endTime: tag("endTime"), timezone: tag("timezone"),
+            monitorGuids: [(.relatedEntities.results // [])[] | select(.source.guid == $g) | .target.guid],
+            tags})' > "$out_dir/downtimes.json" 2>/dev/null || echo "[]" > "$out_dir/downtimes.json"
+    log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/downtimes.json") monitor downtimes"
+}
+
+# --- supplemental/logDataPartitionRules.json ---------------------------------
+export_data_partitions() {
+    local account_id="$1" outdir="$2"
+    log_info "  → logConfigurations.dataPartitionRules"
+    local query vars
+    query=$(account_scoped_query "$account_id" '
+        logConfigurations {
+            dataPartitionRules {
+                id description enabled deleted retentionPolicy targetDataPartition nrql
+                createdAt updatedAt createdBy { email } updatedBy { email }
+            }
+        }
+    ')
+    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
+    nerdgraph_query_vars "$query" "$vars" \
+        | jq '.data.actor.account.logConfigurations.dataPartitionRules // []' \
+        > "$outdir/logDataPartitionRules.json" 2>/dev/null || echo "[]" > "$outdir/logDataPartitionRules.json"
+    log_ok "    data partition rules: $(jq 'length' "$outdir/logDataPartitionRules.json" 2>/dev/null || echo 0)"
+}
+
+# --- supplemental/logObfuscation.json ----------------------------------------
+export_log_obfuscation() {
+    local account_id="$1" outdir="$2"
+    log_info "  → logConfigurations.obfuscationExpressions/obfuscationRules"
+    # SCHEMA-ONLY: the test user is denied these fields (ACCESS_DENIED), so the
+    # selection matches the schema but has not returned data yet. Reading them
+    # needs a role with log obfuscation permissions. A denial is recorded in
+    # `_error` and the export carries on.
+    local query vars response
+    query=$(account_scoped_query "$account_id" '
+        logConfigurations {
+            obfuscationExpressions { id name regex description }
+            obfuscationRules { id name enabled filter description
+                actions { attributes method expression { id name } } }
+        }
+    ')
+    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
+    if response=$(nerdgraph_query_vars "$query" "$vars"); then
+        echo "$response" | jq '{
+            expressions: (.data.actor.account.logConfigurations.obfuscationExpressions // []),
+            rules:       (.data.actor.account.logConfigurations.obfuscationRules // [])
+        }' > "$outdir/logObfuscation.json" 2>/dev/null || echo '{"expressions":[],"rules":[]}' > "$outdir/logObfuscation.json"
+    else
+        echo "$response" | jq '{expressions: [], rules: [],
+            _error: ([.errors[]?.message] | unique | join("; ") | if . == "" then "query failed" else . end)}' \
+            > "$outdir/logObfuscation.json" 2>/dev/null \
+            || echo '{"expressions":[],"rules":[],"_error":"query failed"}' > "$outdir/logObfuscation.json"
+        log_warn "    obfuscation: not readable — $(jq -r '._error' "$outdir/logObfuscation.json" 2>/dev/null)"
+    fi
+    log_ok "    obfuscation rules: $(jq '.rules | length' "$outdir/logObfuscation.json" 2>/dev/null || echo 0), expressions: $(jq '.expressions | length' "$outdir/logObfuscation.json" 2>/dev/null || echo 0)"
+}
+
+# --- supplemental/pipelineCloudRules.json ------------------------------------
+export_pipeline_cloud_rules() {
+    local account_id="$1" outdir="$2"
+    log_info "  → pipelineCloudRules (entityManagement)"
+    # Pipeline cloud rules replace NRQL drop rules (drop rules reached end of
+    # life 2026-06-30). They are entityManagement entities, searched without an
+    # account clause, so rules are kept when scope.id is this account.
+    # PARTLY VERIFIED: the query runs, but the test account has no rules (the
+    # test user may not create them), so the scope filter is unverified.
+    local query='query ($q: String!, $cursor: String) { actor { entityManagement {
+        entitySearch(query: $q, cursor: $cursor) { nextCursor entities {
+          id name type
+          ... on EntityManagementPipelineCloudRuleEntity { description enabled nrql scope { id type } }
+        } } } } }'
+    local cursor="null" all="[]" page=1 err=""
+    while true; do
+        local vars response
+        vars=$(jq -nc --argjson c "$cursor" '{q: "type = '"'"'PIPELINE_CLOUD_RULE'"'"'", cursor: $c}')
+        if ! response=$(nerdgraph_query_vars "$query" "$vars"); then
+            err=$(echo "$response" | jq -r '[.errors[]?.message] | unique | join("; ")' 2>/dev/null)
+            [[ -z "$err" ]] && err="query failed"
+            break
+        fi
+        all=$(json_merge_arrays "$all" "$(echo "$response" | jq '.data.actor.entityManagement.entitySearch.entities // []' 2>/dev/null || echo '[]')")
+        cursor=$(echo "$response" | jq '.data.actor.entityManagement.entitySearch.nextCursor // null' 2>/dev/null || echo null)
+        [[ "$cursor" == "null" ]] && break
+        page=$((page + 1))
+        sleep "$API_DELAY"
+    done
+    printf '%s\n' "$all" | jq --arg aid "$account_id" --arg err "$err" '
+        { rules: [ .[] | select((.scope.id // "" | tostring) == $aid) ] }
+        + (if $err == "" then {} else {_error: $err} end)' \
+        > "$outdir/pipelineCloudRules.json" 2>/dev/null || echo '{"rules":[]}' > "$outdir/pipelineCloudRules.json"
+    [[ -n "$err" ]] && log_warn "    pipeline cloud rules: not readable — $err"
+    log_ok "    pipeline cloud rules: $(jq '.rules | length' "$outdir/pipelineCloudRules.json" 2>/dev/null || echo 0)"
+}
+
+# --- supplemental/keyTransactions.json ---------------------------------------
+export_key_transactions() {
+    local account_id="$1" outdir="$2"
+    log_info "  → keyTransactions"
+    local found guids details
+    found=$(entity_search_all "type = 'KEY_TRANSACTION' AND accountId = ${account_id}") || log_warn "    key transaction search incomplete"
+    guids=$(echo "$found" | jq -c '[.[].guid]')
+    # apdexTarget etc. are on KeyTransactionEntity only, not on the search outline.
+    details=$(entity_details_batched "$guids" 'guid name accountId
+        ... on KeyTransactionEntity { apdexTarget browserApdexTarget metricName application { guid entity { name } } }') \
+        || log_warn "    key transaction details incomplete"
+    printf '%s\n' "$details" | jq 'map({guid, name, accountId, metricName, apdexTarget, browserApdexTarget,
+            applicationGuid: .application.guid, applicationName: .application.entity.name})' \
+        > "$outdir/keyTransactions.json" 2>/dev/null || echo "[]" > "$outdir/keyTransactions.json"
+    log_ok "    key transactions: $(jq 'length' "$outdir/keyTransactions.json" 2>/dev/null || echo 0)"
+}
+
+# --- supplemental/browserApplications.json -----------------------------------
+export_browser_apps() {
+    local account_id="$1" outdir="$2"
+    log_info "  → browserApplications"
+    local found guids details
+    found=$(entity_search_all "domain = 'BROWSER' AND type = 'APPLICATION' AND accountId = ${account_id}") || log_warn "    browser app search incomplete"
+    guids=$(echo "$found" | jq -c '[.[].guid]')
+    details=$(entity_details_batched "$guids" 'guid name accountId tags { key values }
+        ... on BrowserApplicationEntity { applicationId servingApmApplicationId agentInstallType
+            settings { apdexTarget }
+            browserSettings { browserMonitoring { distributedTracing { enabled } loader } } }') \
+        || log_warn "    browser app details incomplete"
+    printf '%s\n' "$details" | jq '.' > "$outdir/browserApplications.json" 2>/dev/null || echo "[]" > "$outdir/browserApplications.json"
+    log_ok "    browser applications: $(jq 'length' "$outdir/browserApplications.json" 2>/dev/null || echo 0)"
 }
 
 # =============================================================================
@@ -1800,7 +2301,18 @@ generate_manifest() {
         synthetics=$(jq 'length' "$d/synthetics/monitors.json" 2>/dev/null || echo 0)
         workloads=$(jq 'length' "$d/workloads/workloads.json" 2>/dev/null || echo 0)
         slis=$(jq 'length' "$d/service_levels/indicators.json" 2>/dev/null || echo 0)
-
+        # v1.4.0 export-breadth counts (0 when the file is absent).
+        local tconds cconds lchans downs plocs creds mcontent
+        tconds=$(jq 'length' "$d/alerts/translated_conditions.json" 2>/dev/null || echo 0)
+        cconds=$(jq 'length' "$d/alerts/compound_conditions.json" 2>/dev/null || echo 0)
+        lchans=$(jq '.channels | length' "$d/alerts/legacy_channels.json" 2>/dev/null || echo 0)
+        downs=$(jq 'length' "$d/synthetics/downtimes.json" 2>/dev/null || echo 0)
+        plocs=$(jq 'length' "$d/synthetics/private_locations.json" 2>/dev/null || echo 0)
+        creds=$(jq 'length' "$d/synthetics/secure_credentials.json" 2>/dev/null || echo 0)
+        mcontent=$(jq '[.[] | select(.steps != null or .script != null)] | length' "$d/synthetics/monitors.json" 2>/dev/null || echo 0)
+        for v in tconds cconds lchans downs plocs creds mcontent; do
+            [[ "${!v}" =~ ^[0-9]+$ ]] || printf -v "$v" '%s' 0
+        done
         account_stats=$(echo "$account_stats" | jq \
             --arg aid "$aid" \
             --argjson dash "$dashboards" \
@@ -1809,13 +2321,27 @@ generate_manifest() {
             --argjson syn "$synthetics" \
             --argjson wl "$workloads" \
             --argjson sli "$slis" \
+            --argjson tconds "$tconds" \
+            --argjson cconds "$cconds" \
+            --argjson lchans "$lchans" \
+            --argjson downs "$downs" \
+            --argjson plocs "$plocs" \
+            --argjson creds "$creds" \
+            --argjson mcontent "$mcontent" \
             '. + {($aid): {
                 dashboards: $dash,
                 alert_policies: $ap,
                 nrql_conditions: $nc,
                 synthetic_monitors: $syn,
                 workloads: $wl,
-                service_level_indicators: $sli
+                service_level_indicators: $sli,
+                translated_conditions: $tconds,
+                compound_conditions: $cconds,
+                legacy_channels: $lchans,
+                synthetic_downtimes: $downs,
+                synthetic_private_locations: $plocs,
+                synthetic_secure_credentials: $creds,
+                synthetic_monitors_with_content: $mcontent
             }}' 2>/dev/null || echo "$account_stats")
     done
 
@@ -1834,8 +2360,14 @@ generate_manifest() {
         lookup=$(jq '.lookups | length' "$s/lookupTables.json" 2>/dev/null || echo 0)
         e2m=$(jq '.rules | length' "$s/eventsToMetricsRules.json" 2>/dev/null || echo 0)
         tags=$(jq '.count // (.results.entities | length) // 0' "$s/entityTags.json" 2>/dev/null || echo 0)
+        local dparts obfus pcrules ktx bapps
+        dparts=$(jq 'length' "$s/logDataPartitionRules.json" 2>/dev/null || echo 0)
+        obfus=$(jq '.rules | length' "$s/logObfuscation.json" 2>/dev/null || echo 0)
+        pcrules=$(jq '.rules | length' "$s/pipelineCloudRules.json" 2>/dev/null || echo 0)
+        ktx=$(jq 'length' "$s/keyTransactions.json" 2>/dev/null || echo 0)
+        bapps=$(jq 'length' "$s/browserApplications.json" 2>/dev/null || echo 0)
         # Guard against non-numeric/empty results (e.g. null) → 0
-        for v in ai_wf ai_dest muting drop logs lookup e2m tags; do
+        for v in ai_wf ai_dest muting drop logs lookup e2m tags dparts obfus pcrules ktx bapps; do
             [[ "${!v}" =~ ^[0-9]+$ ]] || printf -v "$v" '%s' 0
         done
 
@@ -1849,6 +2381,11 @@ generate_manifest() {
             --argjson lookup "$lookup" \
             --argjson e2m "$e2m" \
             --argjson tags "$tags" \
+            --argjson dparts "$dparts" \
+            --argjson obfus "$obfus" \
+            --argjson pcrules "$pcrules" \
+            --argjson ktx "$ktx" \
+            --argjson bapps "$bapps" \
             '. + {($aid): {
                 ai_workflows: $ai_wf,
                 ai_notifications_destinations: $ai_dest,
@@ -1857,7 +2394,12 @@ generate_manifest() {
                 log_parsing_rules: $logs,
                 lookup_tables: $lookup,
                 events_to_metrics_rules: $e2m,
-                entity_tags_matching_filter: $tags
+                entity_tags_matching_filter: $tags,
+                log_data_partition_rules: $dparts,
+                log_obfuscation_rules: $obfus,
+                pipeline_cloud_rules: $pcrules,
+                key_transactions: $ktx,
+                browser_applications: $bapps
             }}' 2>/dev/null || echo "$supplemental_stats")
     done
 
@@ -1891,6 +2433,7 @@ generate_manifest() {
         --argjson export_dashboards "$([[ $EXPORT_DASHBOARDS == true ]] && echo true || echo false)" \
         --argjson export_alerts "$([[ $EXPORT_ALERTS == true ]] && echo true || echo false)" \
         --argjson export_synthetics "$([[ $EXPORT_SYNTHETICS == true ]] && echo true || echo false)" \
+        --argjson export_synthetic_scripts "$([[ $EXPORT_SYNTHETIC_SCRIPTS == true ]] && echo true || echo false)" \
         --argjson export_workloads "$([[ $EXPORT_WORKLOADS == true ]] && echo true || echo false)" \
         --argjson export_service_levels "$([[ $EXPORT_SERVICE_LEVELS == true ]] && echo true || echo false)" \
         --argjson include_rbac "$([[ $INCLUDE_RBAC == true ]] && echo true || echo false)" \
@@ -1903,6 +2446,11 @@ generate_manifest() {
         --argjson export_lookup_tables "$([[ $EXPORT_LOOKUP_TABLES == true ]] && echo true || echo false)" \
         --argjson export_events_to_metrics "$([[ $EXPORT_EVENTS_TO_METRICS == true ]] && echo true || echo false)" \
         --argjson export_entity_tags "$([[ $EXPORT_ENTITY_TAGS == true ]] && echo true || echo false)" \
+        --argjson export_data_partitions "$([[ $EXPORT_DATA_PARTITIONS == true ]] && echo true || echo false)" \
+        --argjson export_log_obfuscation "$([[ $EXPORT_LOG_OBFUSCATION == true ]] && echo true || echo false)" \
+        --argjson export_pipeline_cloud_rules "$([[ $EXPORT_PIPELINE_CLOUD_RULES == true ]] && echo true || echo false)" \
+        --argjson export_key_transactions "$([[ $EXPORT_KEY_TRANSACTIONS == true ]] && echo true || echo false)" \
+        --argjson export_browser_apps "$([[ $EXPORT_BROWSER_APPS == true ]] && echo true || echo false)" \
         --arg entity_tag_key "$ENTITY_TAG_KEY" \
         --arg entity_tag_value "$ENTITY_TAG_VALUE" \
         --argjson supplemental_stats "$supplemental_stats" \
@@ -1927,6 +2475,7 @@ generate_manifest() {
                 dashboards: $export_dashboards,
                 alerts: $export_alerts,
                 synthetics: $export_synthetics,
+                synthetic_scripts: $export_synthetic_scripts,
                 workloads: $export_workloads,
                 service_levels: $export_service_levels,
                 rbac: $include_rbac,
@@ -1945,7 +2494,12 @@ generate_manifest() {
                     log_parsing_rules: $export_log_configs,
                     lookup_tables: $export_lookup_tables,
                     events_to_metrics_rules: $export_events_to_metrics,
-                    entity_tags: $export_entity_tags
+                    entity_tags: $export_entity_tags,
+                    log_data_partition_rules: $export_data_partitions,
+                    log_obfuscation: $export_log_obfuscation,
+                    pipeline_cloud_rules: $export_pipeline_cloud_rules,
+                    key_transactions: $export_key_transactions,
+                    browser_applications: $export_browser_apps
                 },
                 entity_tag_filter: { key: $entity_tag_key, value: $entity_tag_value },
                 statistics: $supplemental_stats,
@@ -1998,7 +2552,11 @@ generate_summary() {
         synthetics=$(jq 'length' "$d/synthetics/monitors.json" 2>/dev/null || echo 0)
         workloads=$(jq 'length' "$d/workloads/workloads.json" 2>/dev/null || echo 0)
         slis=$(jq 'length' "$d/service_levels/indicators.json" 2>/dev/null || echo 0)
-
+        local tconds cconds lchans downs
+        tconds=$(jq 'length' "$d/alerts/translated_conditions.json" 2>/dev/null || echo 0)
+        cconds=$(jq 'length' "$d/alerts/compound_conditions.json" 2>/dev/null || echo 0)
+        lchans=$(jq '.channels | length' "$d/alerts/legacy_channels.json" 2>/dev/null || echo 0)
+        downs=$(jq 'length' "$d/synthetics/downtimes.json" 2>/dev/null || echo 0)
         summary_lines+="### Account ${aid} — ${name}
 
 - **Dashboards:** ${dashboards}
@@ -2007,7 +2565,10 @@ generate_summary() {
 - **Synthetic Monitors:** ${synthetics}
 - **Workloads:** ${workloads}
 - **Service Level Indicators:** ${slis}
-
+- **Non-NRQL Conditions (as NRQL):** ${tconds}
+- **Compound Conditions:** ${cconds}
+- **Legacy Alert Channels:** ${lchans}
+- **Monitor Downtimes:** ${downs}
 "
     done
 
@@ -2181,18 +2742,22 @@ ${BOLD}TARGETING:${NC}
   --accounts IDS          Comma-separated account IDs (auto-discovers if omitted)
 
 ${BOLD}EXPORT OPTIONS:${NC}
-  --all                   Export EVERYTHING — the 5 core types below + the 8
+  --all                   Export EVERYTHING — the 5 core types below + the 13
                           supplemental types (the full migration corpus)
   --dashboards            Export dashboards and NRQL widget queries
-  --alerts                Export alert policies and NRQL conditions
-  --synthetics            Export synthetic monitor configurations
+  --alerts                Export alert policies, all alert conditions, compound
+                          conditions and channels (legacy ones via REST v2)
+  --synthetics            Export synthetic monitors (with step-monitor steps),
+                          private locations, secure credential names and downtimes
+  --synthetic-scripts     Also export scripted monitors' script text (opt-in;
+                          not part of --all; needs --synthetics or --all)
   --workloads             Export workload configurations
   --service-levels        Export service level indicators (SLOs)
   --rbac                  Export users and groups (contains PII — opt-in)
   --usage                 Generate usage analytics via NRQL audit queries (opt-in)
 
 ${BOLD}SUPPLEMENTAL OBJECT TYPES (opt in; all included by --all):${NC}
-  --supplemental          Enable all 8 supplemental types below (without core)
+  --supplemental          Enable all 13 supplemental types below (without core)
   --ai-workflows          AI/incident workflows
   --ai-destinations       AI notification destinations
   --muting-rules          Alert muting rules
@@ -2201,8 +2766,13 @@ ${BOLD}SUPPLEMENTAL OBJECT TYPES (opt in; all included by --all):${NC}
   --lookup-tables         Lookup tables (placeholder)
   --events-to-metrics     Events-to-metrics rules
   --entity-tags           Entity tag export
+  --data-partitions       Log data-partition rules
+  --log-obfuscation       Log obfuscation expressions and rules (needs permission)
+  --pipeline-cloud-rules  Pipeline cloud rules (successor to drop rules)
+  --key-transactions      APM key transactions
+  --browser-apps          Browser (RUM) application settings
   --no-<type>             Subtract one of the above from --all/--supplemental
-  --no-supplemental       Subtract all 8 supplemental types from --all
+  --no-supplemental       Subtract all 13 supplemental types from --all
   --tag-key KEY           entity-tag filter key   (default: team)
   --tag-value VALUE       entity-tag filter value (default: migration)
 
@@ -2249,10 +2819,14 @@ parse_args() {
                               EXPORT_AI_WORKFLOWS=true; EXPORT_AI_DESTINATIONS=true;
                               EXPORT_MUTING_RULES=true; EXPORT_DROP_RULES=true;
                               EXPORT_LOG_CONFIGS=true; EXPORT_LOOKUP_TABLES=true;
-                              EXPORT_EVENTS_TO_METRICS=true; EXPORT_ENTITY_TAGS=true; shift ;;
+                              EXPORT_EVENTS_TO_METRICS=true; EXPORT_ENTITY_TAGS=true;
+                              EXPORT_DATA_PARTITIONS=true; EXPORT_LOG_OBFUSCATION=true;
+                              EXPORT_PIPELINE_CLOUD_RULES=true; EXPORT_KEY_TRANSACTIONS=true;
+                              EXPORT_BROWSER_APPS=true; shift ;;
             --dashboards)     EXPORT_DASHBOARDS=true; shift ;;
             --alerts)         EXPORT_ALERTS=true; shift ;;
             --synthetics)     EXPORT_SYNTHETICS=true; shift ;;
+            --synthetic-scripts) EXPORT_SYNTHETIC_SCRIPTS=true; shift ;;
             --workloads)      EXPORT_WORKLOADS=true; shift ;;
             --service-levels) EXPORT_SERVICE_LEVELS=true; shift ;;
             --rbac)           INCLUDE_RBAC=true; shift ;;
@@ -2262,7 +2836,10 @@ parse_args() {
             --supplemental)         EXPORT_AI_WORKFLOWS=true; EXPORT_AI_DESTINATIONS=true;
                                     EXPORT_MUTING_RULES=true; EXPORT_DROP_RULES=true;
                                     EXPORT_LOG_CONFIGS=true; EXPORT_LOOKUP_TABLES=true;
-                                    EXPORT_EVENTS_TO_METRICS=true; EXPORT_ENTITY_TAGS=true; shift ;;
+                                    EXPORT_EVENTS_TO_METRICS=true; EXPORT_ENTITY_TAGS=true;
+                                    EXPORT_DATA_PARTITIONS=true; EXPORT_LOG_OBFUSCATION=true;
+                              EXPORT_PIPELINE_CLOUD_RULES=true; EXPORT_KEY_TRANSACTIONS=true;
+                              EXPORT_BROWSER_APPS=true; shift ;;
             --ai-workflows)         EXPORT_AI_WORKFLOWS=true; shift ;;
             --ai-destinations)      EXPORT_AI_DESTINATIONS=true; shift ;;
             --muting-rules)         EXPORT_MUTING_RULES=true; shift ;;
@@ -2271,6 +2848,11 @@ parse_args() {
             --lookup-tables)        EXPORT_LOOKUP_TABLES=true; shift ;;
             --events-to-metrics)    EXPORT_EVENTS_TO_METRICS=true; shift ;;
             --entity-tags)          EXPORT_ENTITY_TAGS=true; shift ;;
+            --data-partitions)      EXPORT_DATA_PARTITIONS=true; shift ;;
+            --log-obfuscation)      EXPORT_LOG_OBFUSCATION=true; shift ;;
+            --pipeline-cloud-rules) EXPORT_PIPELINE_CLOUD_RULES=true; shift ;;
+            --key-transactions)     EXPORT_KEY_TRANSACTIONS=true; shift ;;
+            --browser-apps)         EXPORT_BROWSER_APPS=true; shift ;;
             # ...and opt out individually (subtract from --all / --supplemental).
             --no-ai-workflows)      EXPORT_AI_WORKFLOWS=false; shift ;;
             --no-ai-destinations)   EXPORT_AI_DESTINATIONS=false; shift ;;
@@ -2280,10 +2862,18 @@ parse_args() {
             --no-lookup-tables)     EXPORT_LOOKUP_TABLES=false; shift ;;
             --no-events-to-metrics) EXPORT_EVENTS_TO_METRICS=false; shift ;;
             --no-entity-tags)       EXPORT_ENTITY_TAGS=false; shift ;;
+            --no-data-partitions)      EXPORT_DATA_PARTITIONS=false; shift ;;
+            --no-log-obfuscation)      EXPORT_LOG_OBFUSCATION=false; shift ;;
+            --no-pipeline-cloud-rules) EXPORT_PIPELINE_CLOUD_RULES=false; shift ;;
+            --no-key-transactions)     EXPORT_KEY_TRANSACTIONS=false; shift ;;
+            --no-browser-apps)         EXPORT_BROWSER_APPS=false; shift ;;
             --no-supplemental)      EXPORT_AI_WORKFLOWS=false; EXPORT_AI_DESTINATIONS=false;
                                     EXPORT_MUTING_RULES=false; EXPORT_DROP_RULES=false;
                                     EXPORT_LOG_CONFIGS=false; EXPORT_LOOKUP_TABLES=false;
-                                    EXPORT_EVENTS_TO_METRICS=false; EXPORT_ENTITY_TAGS=false; shift ;;
+                                    EXPORT_EVENTS_TO_METRICS=false; EXPORT_ENTITY_TAGS=false;
+                                    EXPORT_DATA_PARTITIONS=false; EXPORT_LOG_OBFUSCATION=false;
+                              EXPORT_PIPELINE_CLOUD_RULES=false; EXPORT_KEY_TRANSACTIONS=false;
+                              EXPORT_BROWSER_APPS=false; shift ;;
             --tag-key)        ENTITY_TAG_KEY="$2"; shift 2 ;;
             --tag-value)      ENTITY_TAG_VALUE="$2"; shift 2 ;;
             --anonymize)      ANONYMIZE=true; shift ;;
@@ -2404,7 +2994,11 @@ main() {
         [[ "$EXPORT_LOOKUP_TABLES"     == "true" ]] && export_lookup_tables     "$account_id" "$supp_dir"
         [[ "$EXPORT_EVENTS_TO_METRICS" == "true" ]] && export_events_to_metrics "$account_id" "$supp_dir"
         [[ "$EXPORT_ENTITY_TAGS"       == "true" ]] && export_entity_tags       "$account_id" "$supp_dir"
-
+        [[ "$EXPORT_DATA_PARTITIONS"      == "true" ]] && export_data_partitions      "$account_id" "$supp_dir"
+        [[ "$EXPORT_LOG_OBFUSCATION"      == "true" ]] && export_log_obfuscation      "$account_id" "$supp_dir"
+        [[ "$EXPORT_PIPELINE_CLOUD_RULES" == "true" ]] && export_pipeline_cloud_rules "$account_id" "$supp_dir"
+        [[ "$EXPORT_KEY_TRANSACTIONS"     == "true" ]] && export_key_transactions     "$account_id" "$supp_dir"
+        [[ "$EXPORT_BROWSER_APPS"         == "true" ]] && export_browser_apps         "$account_id" "$supp_dir"
         [[ "$INCLUDE_USAGE"         == "true" ]] && generate_analytics_for_account    "$account_id"
         echo ""
     done

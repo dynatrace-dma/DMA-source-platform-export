@@ -10,3 +10,7 @@
 # build-docs.sh output (template + assets are tracked, rendered pages are not)
 newrelic-export/docs_html/*.html
 !newrelic-export/docs_html/html-template.html
+newrelic-export/docs_html/img/
+
+# build-docs.sh --out _site (GitHub Pages build)
+_site/

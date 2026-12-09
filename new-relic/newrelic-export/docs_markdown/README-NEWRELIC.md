@@ -193,14 +193,16 @@ curl -s -X POST https://api.newrelic.com/graphql \
 | `--api-key KEY` | `-ApiKey KEY` | required | New Relic User API Key |
 | `--accounts IDS` | `-Accounts IDS` | auto-discover | Comma-separated account IDs |
 | `--region REGION` | `-Region REGION` | `US` | `US` or `EU` |
-| `--all` | `-All` | off | Dashboards + alerts + synthetics + workloads + service levels |
+| `--all` | `-All` | off | Dashboards + alerts + synthetics + workloads + service levels + the 13 supplemental types |
 | `--dashboards` | `-Dashboards` | off | Export dashboards |
-| `--alerts` | `-Alerts` | off | Export alert policies and NRQL conditions |
-| `--synthetics` | `-Synthetics` | off | Export synthetic monitors |
+| `--alerts` | `-Alerts` | off | Export alert policies, NRQL conditions, non-NRQL conditions (as NRQL), compound conditions and legacy channels (redacted) |
+| `--synthetics` | `-Synthetics` | off | Export synthetic monitors (with step-monitor steps), private locations, secure credential names and downtimes |
+| `--synthetic-scripts` | — | off | Also export scripted monitors' script text. Bash only; not part of `--all` |
 | `--workloads` | `-Workloads` | off | Export workloads |
 | `--service-levels` | `-ServiceLevels` | off | Export service level indicators |
 | `--rbac` | `-Rbac` | off | Users and groups (contains PII) |
 | `--usage` | `-Usage` | off | Usage analytics (NRQL queries on audit data) |
+| `--supplemental` | — | off | All 13 supplemental types (bash only). One type: `--ai-workflows`, `--ai-destinations`, `--muting-rules`, `--drop-rules`, `--log-configs`, `--lookup-tables`, `--events-to-metrics`, `--entity-tags`, `--data-partitions`, `--log-obfuscation`, `--pipeline-cloud-rules`, `--key-transactions`, `--browser-apps`. Subtract with `--no-<type>` or `--no-supplemental` |
 | `--anonymize` | `-Anonymize` | off | Also produce SHA-256 masked archive |
 | `--output-dir DIR` | `-OutputDir DIR` | `/tmp/dma_newrelic_...` | Custom working directory |
 | `--debug` | `-Debug` | off | Verbose logging |

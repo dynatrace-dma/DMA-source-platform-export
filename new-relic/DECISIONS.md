@@ -132,3 +132,52 @@ Technical decisions made in this project.
 **Trade-offs:** Sourcing `.env` executes it as shell — a malformed or malicious file runs code. Acceptable: the file is user-authored, git-ignored, and the same trust model as direnv/dotenv tooling.
 
 **Revisit if:** The PowerShell port needs parity (it currently has no `.env` support), or multi-tenant engagements need more than one credential set per checkout.
+
+---
+
+## 2026-12-04 — Publish the DMA New Relic walkthroughs from this repo's Pages site
+
+**Chosen:** Copy the three walkthroughs and their screenshots from dma-platform (`docs/newrelic/`) into `newrelic-export/docs_markdown/` with `sync-walkthroughs.sh`, and publish them with the export script docs as a GitHub Pages site built by `build-docs.sh`. dma-platform stays the source of the walkthroughs.
+
+**Alternatives:**
+- A new public repository for the site. Rejected: the internal walkthrough is written for Dynatrace staff, and dma-platform is an internal repository.
+- Fetch the walkthroughs from dma-platform during the Pages build. Rejected for now: dma-platform is internal, so the workflow would need a cross-repository token.
+- Move the walkthroughs here for good. Not chosen: they describe the DMA product and change with it, in dma-platform pull requests.
+
+**Why:** This repo is the customer-facing start of the New Relic track (the export script), it already had a pandoc build and the DMA HTML template, and it is internal, so the site has the same audience as the sources.
+
+**Trade-offs:** The walkthroughs exist twice. A change in dma-platform reaches the site only after someone runs `sync-walkthroughs.sh` and merges the result here.
+
+**Revisit if:** The walkthroughs need to reach customers without a Dynatrace GitHub login, or the copies drift from dma-platform.
+
+---
+
+## 2026-12-06 — Read legacy alert channels from REST v2
+
+**User decision:** Export legacy alert channels with one REST API v2 call (`alerts/legacy_channels.json`), as the v1.4.0 breadth build does. This narrows the 2026-04-21 "NerdGraph as sole API interface" decision, which listed these channels as a known gap.
+
+**Alternatives:**
+- Keep the gap and tell customers to move their policies to workflows before the export. Rejected: the channels still notify, so a migration that drops them loses alert routing without a warning.
+- Count the channels but not export their configuration. Rejected: the converter needs the type and target to rebuild the notification.
+
+**Why:** Channels created with the REST API or the `newrelic_alert_channel` Terraform resource still notify for policies never moved to workflows, and NerdGraph (`aiNotifications`) does not return them. REST v2 is the only read path.
+
+**Trade-offs:** A second API surface (REST v2 is in maintenance mode and could be retired). A REST v2 call reads only the key's own account, so a channel is written only when one of its policies was exported for that account; channels linked to no policy are counted, not written. Channel configuration can hold secrets, so every key outside a short allowlist is redacted and `base_url` keeps only scheme and host.
+
+**Revisit if:** New Relic retires REST v2 or adds legacy channels to NerdGraph.
+
+---
+
+## 2026-12-06 — Scripted monitor script text is opt-in (`--synthetic-scripts`)
+
+**User decision:** Export scripted monitors' script text only with `--synthetic-scripts`. It is off by default and not part of `--all`. Step monitors' steps always export with `--synthetics`.
+
+**Alternatives:**
+- Export scripts with `--synthetics`. Rejected: script text often holds hard-coded URLs, user names and other customer detail, and the archive is handed to the DMA team.
+- Never export scripts. Rejected: some migrations need the script to rebuild the monitor.
+
+**Why:** The customer decides whether script text leaves their account, and a plain `--all` run never carries it.
+
+**Trade-offs:** A default export cannot rebuild scripted monitors; the converter sees `script: null` and must ask for a re-run with the flag. The `script { text }` selection is in the schema but was not verified on a live account before v1.4.0.
+
+**Revisit if:** The converter can rebuild scripted monitors without their text, or customers routinely need the flag.
