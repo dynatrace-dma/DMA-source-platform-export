@@ -79,6 +79,11 @@ Master index file. Always present.
   "export_tool": "dma-newrelic-export",
   "export_timestamp": "2026-04-21T14:05:23Z",
   "export_end_timestamp": "2026-04-21T14:07:41Z",
+  "export_complete": false,
+  "incomplete": [
+    "account_1234567/alerts/policies.json: policy page 2 failed after retries; later pages not read",
+    "account_1234567/alerts/legacy_channels.json: policies.json is incomplete, so channels linked only to the missing policies are left out"
+  ],
   "source_system": {
     "platform": "New Relic",
     "region": "US",
@@ -133,6 +138,14 @@ or `script`. The `supplemental` block holds `options` (one flag per supplemental
 `log_data_partition_rules`, `log_obfuscation`, `pipeline_cloud_rules`, `key_transactions` and `browser_applications`)
 and per-account `statistics` (with `log_data_partition_rules`, `log_obfuscation_rules`, `pipeline_cloud_rules`,
 `key_transactions` and `browser_applications`).
+
+`export_complete` and `incomplete` (bash, added in v1.5.0) are always present. `export_complete` is
+`true` and `incomplete` is `[]` when every collector read all of its data. Otherwise `incomplete` has one string per
+problem, `<path in the archive>: <reason>`, for this archive's account and for the shared `_systeminfo/` and `_rbac/`
+files. A problem is a page or batch that failed after 3 attempts, a cursor that NerdGraph returned twice, a query that
+returned errors, a permission denial, or the 100-page limit of the legacy channel export. The listed file is still
+written, with what was read (or an empty list of its usual shape), so `incomplete` says which counts are too low. The
+script also exits with code 3 and lists the same problems in `dma-env-summary.md`.
 
 ---
 
@@ -359,7 +372,8 @@ Legacy alert channels, read from REST API v2 (they are not in NerdGraph):
 A channel is written only when one of its `policy_ids` is a policy in this account's `policies.json`. Channels linked
 to no policy are counted in `unattributed_channels`, not written. Every configuration value is redacted except
 `payload_type`, `payload`, `include_json_attachment`, `channel`, `recipients`, `teams`, `tags` and `region`;
-`base_url` keeps only its scheme and host. `complete` is `false` when a page failed.
+`base_url` keeps only its scheme and host. `complete` is `false` when a page failed, when the export stopped at its
+100-page limit, or when `policies.json` is incomplete (channels of the missing policies are then missing too).
 
 ---
 

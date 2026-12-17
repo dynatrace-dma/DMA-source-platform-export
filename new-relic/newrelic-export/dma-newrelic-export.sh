@@ -1,17 +1,14 @@
 #!/bin/bash
-# LINE ENDING FIX: Auto-detect and fix Windows CRLF line endings
-# If you see "$'\r': command not found" errors, this block will auto-fix and re-run
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]] && grep -q $'\r' "$0" 2>/dev/null; then
-    echo "Detected Windows line endings (CRLF). Converting to Unix (LF)..."
-    sed -i.bak 's/\r$//' "$0" && rm -f "$0.bak"
-    exec bash "$0" "$@"
-fi
+# LINE ENDING FIX: a copy saved with Windows (CRLF) line endings converts itself to Unix (LF) and runs again.
+# It must stay ONE line ending in a comment: with CRLF every line ends in \r, and bash reads the line before it
+# runs anything. The trailing comment absorbs that \r; a multi-line block would fail on "then\r" first.
+if [ -z "${DMA_CRLF_FIXED:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ] && grep -q "$(printf '\r')" "$0" 2>/dev/null; then echo "Windows (CRLF) line endings found in $0: converting it to Unix (LF) line endings and running it again." >&2; if tr -d '\r' < "$0" > "$0.lf.$$" && cat "$0.lf.$$" > "$0"; then rm -f "$0.lf.$$"; DMA_CRLF_FIXED=1 exec "${BASH:-bash}" "$0" "$@"; fi; rm -f "$0.lf.$$"; printf '%s\n' "ERROR: could not convert $0. Convert it with: tr -d '\r' < $0 > fixed.sh" >&2; exit 1; fi # keep: this comment absorbs a trailing CR
 
 ################################################################################
 #
 #  DMA New Relic Export Script
 #
-#  Version: v1.4.4            Released: 2026-12-09
+#  Version: v1.5.0            Released: 2026-12-17
 #
 #  (This line and the SCRIPT_VERSION constant are checked against each other at
 #   startup — if they ever disagree the script says so on stderr. The banner
@@ -109,7 +106,7 @@ set -o pipefail  # Fail on pipe errors (not set -e — we handle errors graceful
 # SCRIPT CONFIGURATION
 # =============================================================================
 
-readonly SCRIPT_VERSION="1.4.4"
+readonly SCRIPT_VERSION="1.5.0"
 
 # Banner/constant drift guard. The header comment is what a human reads when
 # they open this file, so it must not silently disagree with what actually runs
@@ -140,6 +137,16 @@ readonly ENTITY_FETCH_BATCH=25
 # over 225 fields as "too complex", so a batch of 25 always failed above 6
 # workloads (issue #17). 5 workloads = 183 fields.
 readonly WORKLOAD_DEF_BATCH=5
+# Legacy REST v2 channel pages read at most (see export_legacy_channels).
+readonly LEGACY_CHANNEL_PAGE_CAP=100
+
+# Exit codes (also in the usage text and README-NEWRELIC.md). 1 stays the
+# code for bad arguments, missing tools and failed account discovery.
+readonly EXIT_AUTH_FAILED=2   # New Relic rejected the API key (HTTP 401/403) on the first call; no archive
+readonly EXIT_INCOMPLETE=3    # archives written, but some data could not be read (see "incomplete")
+# nerdgraph_query / nerdgraph_query_vars return this for HTTP 401/403, and 1
+# for every other failure, so callers can tell a rejected key apart.
+readonly NG_AUTH_FAILED=2
 
 # =============================================================================
 # ANSI COLOR CODES
@@ -181,8 +188,18 @@ EXPORT_WORKLOADS=false
 EXPORT_SERVICE_LEVELS=false
 INCLUDE_RBAC=false
 INCLUDE_USAGE=false
+# --estimate: count what an export would collect, print the numbers and exit.
+# Collects no configuration and writes no archive, log or output directory.
+ESTIMATE=false
 ANONYMIZE=false
 DEBUG=false
+
+# Data the run could not read, one entry per problem:
+# "<account id><TAB><path in the archive>: <reason>", with an empty account id
+# for content shared by all accounts (_systeminfo, _rbac). Filled by
+# mark_incomplete; reported in the manifests, the summary, the final screen
+# output and the exit code (EXIT_INCOMPLETE).
+INCOMPLETE_ITEMS=()
 
 # Supplemental object-type toggles (folded in from nr-supplemental-export.sh
 # v0.2.0 in v1.2.0). Default FALSE — opt in exactly like the core types:
@@ -369,10 +386,10 @@ nerdgraph_query() {
                 ;;
             401)
                 log_error "Authentication failed (HTTP 401). Verify your --api-key."
-                echo "{}"; return 1 ;;
+                echo "{}"; return "$NG_AUTH_FAILED" ;;
             403)
                 log_error "Permission denied (HTTP 403). Ensure the API key has Full Platform Access."
-                echo "{}"; return 1 ;;
+                echo "{}"; return "$NG_AUTH_FAILED" ;;
             000)
                 log_warn "Network error — could not reach $GRAPHQL_ENDPOINT (attempt $((attempt+1))/$API_RETRY_COUNT)"
                 ;;
@@ -445,10 +462,10 @@ nerdgraph_query_vars() {
                 ;;
             401)
                 log_error "Authentication failed (HTTP 401). Verify your --api-key."
-                echo "{}"; return 1 ;;
+                echo "{}"; return "$NG_AUTH_FAILED" ;;
             403)
                 log_error "Permission denied (HTTP 403). Ensure the API key has Full Platform Access."
-                echo "{}"; return 1 ;;
+                echo "{}"; return "$NG_AUTH_FAILED" ;;
             000)
                 log_warn "Network error — could not reach $GRAPHQL_ENDPOINT (attempt $((attempt+1))/$API_RETRY_COUNT)"
                 ;;
@@ -507,6 +524,80 @@ count_json_array_file() {
 }
 
 # =============================================================================
+# INCOMPLETE-DATA TRACKING
+# =============================================================================
+# Every collector that loses data (a failed page or batch, a repeated cursor,
+# a page cap) calls mark_incomplete. The list ends up in each archive's
+# manifest ("export_complete", "incomplete"), in dma-env-summary.md and on
+# screen, and makes the run exit with EXIT_INCOMPLETE.
+
+# incomplete_path ACCOUNT_ID FILE — FILE's path inside the archive: under
+# account_<id>/ for an account's file, as given for shared content.
+incomplete_path() {
+    if [[ -n "$1" ]]; then
+        printf '%s' "account_${1}/${2}"
+    else
+        printf '%s' "$2"
+    fi
+}
+
+# mark_incomplete ACCOUNT_ID FILE REASON — ACCOUNT_ID is empty for content
+# shared by all accounts (FILE then starts with _systeminfo/ or _rbac/);
+# otherwise FILE is relative to account_<id>/. Must run in the main shell, not
+# inside $(...), where the array change would be lost: helpers that run inside
+# $(...) return non-zero instead, and their caller records the problem.
+mark_incomplete() {
+    local account="$1" path reason="$3"
+    path=$(incomplete_path "$1" "$2")
+    reason=${reason//$'\n'/ }
+    reason=${reason//$'\t'/ }
+    INCOMPLETE_ITEMS+=("${account}"$'\t'"${path}: ${reason}")
+    log_error "${path} is INCOMPLETE: ${reason}"
+}
+
+# incomplete_has ACCOUNT_ID FILE — true when FILE was already marked incomplete.
+incomplete_has() {
+    local entry path
+    path=$(incomplete_path "$1" "$2")
+    for entry in "${INCOMPLETE_ITEMS[@]}"; do
+        [[ "$entry" == "$1"$'\t'"${path}: "* ]] && return 0
+    done
+    return 1
+}
+
+# The list as JSON: [{account: "123" | null, detail: "PATH: REASON"}, ...].
+incomplete_json() {
+    if [[ ${#INCOMPLETE_ITEMS[@]} -eq 0 ]]; then
+        echo '[]'
+        return
+    fi
+    printf '%s\n' "${INCOMPLETE_ITEMS[@]}" \
+        | jq -R 'split("\t") | {account: (if .[0] == "" then null else .[0] end), detail: (.[1:] | join(" "))}' \
+        | jq -s '.'
+}
+
+# Paged loops keep the cursors they have followed in a "|"-separated string.
+# cursor_repeated VAR CURSOR returns 0 when CURSOR is already in $VAR: NerdGraph
+# handed back a cursor it gave before, and following it would loop forever.
+# Otherwise it adds CURSOR to $VAR and returns 1.
+cursor_repeated() {
+    local _cr_seen="${!1}"
+    [[ "$_cr_seen" == *"|$2|"* ]] && return 0
+    printf -v "$1" '%s|%s|' "$_cr_seen" "$2"
+    return 1
+}
+
+# Stop the run when New Relic rejected the API key. $1 = exit status of the
+# first NerdGraph call. Nothing is exported with a rejected key, so an archive
+# of empty files must not be produced.
+stop_if_auth_failed() {
+    [[ "$1" -eq "$NG_AUTH_FAILED" ]] || return 0
+    log_error "New Relic rejected the API key (HTTP 401/403) — nothing was exported and no archive was written."
+    log_error "Check that --api-key is a User key (NRAK-...) that is still valid and has access to the accounts."
+    exit "$EXIT_AUTH_FAILED"
+}
+
+# =============================================================================
 # ACCOUNT DISCOVERY
 # =============================================================================
 
@@ -514,11 +605,14 @@ export_accounts() {
     log_info "Exporting account information..."
     mkdir -p "$OUTPUT_DIR/_systeminfo"
 
-    local response
-    response=$(nerdgraph_query '{ actor { accounts { id name } } }')
+    local response rc=0
+    response=$(nerdgraph_query '{ actor { accounts { id name } } }') || rc=$?
+    # With --accounts this is the run's first call: a rejected key stops here.
+    stop_if_auth_failed "$rc"
 
     echo "$response" | jq '.data.actor.accounts // []' > "$OUTPUT_DIR/_systeminfo/accounts.json" 2>/dev/null \
         || echo "[]" > "$OUTPUT_DIR/_systeminfo/accounts.json"
+    [[ $rc -ne 0 ]] && mark_incomplete "" "_systeminfo/accounts.json" "account list query failed after retries"
 
     local count
     count=$(count_json_array_file "$OUTPUT_DIR/_systeminfo/accounts.json")
@@ -527,8 +621,9 @@ export_accounts() {
 
 discover_account_ids() {
     log_info "Discovering accessible accounts..."
-    local response
-    response=$(nerdgraph_query '{ actor { accounts { id name } } }')
+    local response rc=0
+    response=$(nerdgraph_query '{ actor { accounts { id name } } }') || rc=$?
+    stop_if_auth_failed "$rc"
 
     local ids_str
     ids_str=$(echo "$response" | jq -r '[.data.actor.accounts[].id] | @sh' 2>/dev/null | tr -d "'")
@@ -554,7 +649,7 @@ export_dashboards_for_account() {
     log_info "  [Account $account_id] Exporting dashboards..."
 
     # Phase 1 — discover GUIDs via entitySearch (Outline types)
-    local cursor="null"
+    local cursor="null" seen_cursors=""
     local all_guids="[]"
     local page=1
 
@@ -584,7 +679,7 @@ GRAPHQL
 )
         local response
         if ! response=$(nerdgraph_query "$query"); then
-            log_error "  [Account $account_id] Dashboard entitySearch failed after retries (page $page) — export is INCOMPLETE"
+            mark_incomplete "$account_id" "dashboards/dashboards.json" "dashboard search page $page failed after retries; later pages not read"
             break
         fi
 
@@ -600,6 +695,10 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "$account_id" "dashboards/dashboards.json" "dashboard search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -675,7 +774,7 @@ GRAPHQL
         # for them on the next batch.
         [[ $fetched -eq 0 && $retried_without -eq 1 ]] && want_variables=1
         if [[ $fetched -eq 0 ]]; then
-            log_error "  [Account $account_id] Dashboard detail batch $batch_num failed after retries — export is INCOMPLETE"
+            mark_incomplete "$account_id" "dashboards/dashboards.json" "detail batch $batch_num (up to $ENTITY_FETCH_BATCH dashboards) failed after retries"
         fi
 
         local batch_entities
@@ -710,7 +809,7 @@ export_alerts_for_account() {
     log_info "  [Account $account_id] Exporting alert policies..."
 
     # --- Policies ---
-    local cursor="null"
+    local cursor="null" seen_cursors="" page=1
     local all_policies="[]"
 
     while true; do
@@ -734,7 +833,10 @@ export_alerts_for_account() {
 GRAPHQL
 )
         local response
-        response=$(nerdgraph_query "$query")
+        if ! response=$(nerdgraph_query "$query"); then
+            mark_incomplete "$account_id" "alerts/policies.json" "policy page $page failed after retries; later pages not read"
+            break
+        fi
 
         local page_items next_cursor
         page_items=$(echo "$response" | jq '.data.actor.account.alerts.policiesSearch.policies // []' 2>/dev/null || echo "[]")
@@ -744,6 +846,11 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "$account_id" "alerts/policies.json" "policy search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
+        page=$((page + 1))
         sleep "$API_DELAY"
     done
 
@@ -754,7 +861,7 @@ GRAPHQL
 
     # --- NRQL Conditions ---
     log_info "  [Account $account_id] Exporting NRQL alert conditions..."
-    cursor="null"
+    cursor="null" seen_cursors="" page=1
     local all_conditions="[]"
 
     while true; do
@@ -794,7 +901,10 @@ GRAPHQL
 GRAPHQL
 )
         local response
-        response=$(nerdgraph_query "$query")
+        if ! response=$(nerdgraph_query "$query"); then
+            mark_incomplete "$account_id" "alerts/nrql_conditions.json" "NRQL condition page $page failed after retries; later pages not read"
+            break
+        fi
 
         local page_items next_cursor
         page_items=$(echo "$response" | jq '.data.actor.account.alerts.nrqlConditionsSearch.nrqlConditions // []' 2>/dev/null || echo "[]")
@@ -804,6 +914,11 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "$account_id" "alerts/nrql_conditions.json" "NRQL condition search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
+        page=$((page + 1))
         sleep "$API_DELAY"
     done
 
@@ -821,11 +936,13 @@ GRAPHQL
     dests=$(paged_connection 'query ($id: Int!, $cursor: String) { actor { account(id: $id) {
         aiNotifications { destinations(cursor: $cursor) { nextCursor
           entities { id name type status isUserAuthenticated properties { key value } } } } } } }' \
-        "$vars" '.data.actor.account.aiNotifications.destinations' entities "[Account $account_id] destinations")
+        "$vars" '.data.actor.account.aiNotifications.destinations' entities "[Account $account_id] destinations") \
+        || mark_incomplete "$account_id" "alerts/notification_channels.json" "not every page of destinations was read (see export.log)"
     chans=$(paged_connection 'query ($id: Int!, $cursor: String) { actor { account(id: $id) {
         aiNotifications { channels(cursor: $cursor) { nextCursor
           entities { id name type destinationId product status } } } } } }' \
-        "$vars" '.data.actor.account.aiNotifications.channels' entities "[Account $account_id] channels")
+        "$vars" '.data.actor.account.aiNotifications.channels' entities "[Account $account_id] channels") \
+        || mark_incomplete "$account_id" "alerts/notification_channels.json" "not every page of channels was read (see export.log)"
     printf '%s\n%s\n' "$dests" "$chans" \
         | jq -s '{destinations: (.[0].entities // []), channels: (.[1].entities // [])}' \
         > "$out_dir/notification_channels.json" 2>/dev/null \
@@ -853,7 +970,7 @@ export_synthetics_for_account() {
     log_info "  [Account $account_id] Exporting synthetic monitors..."
 
     # Phase 1 — discover GUIDs
-    local cursor="null"
+    local cursor="null" seen_cursors=""
     local all_guids="[]"
     local page=1
 
@@ -881,7 +998,7 @@ GRAPHQL
 )
         local response
         if ! response=$(nerdgraph_query "$query"); then
-            log_error "  [Account $account_id] Synthetic monitor entitySearch failed after retries (page $page) — export is INCOMPLETE"
+            mark_incomplete "$account_id" "synthetics/monitors.json" "monitor search page $page failed after retries; later pages not read"
             break
         fi
 
@@ -895,6 +1012,10 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "$account_id" "synthetics/monitors.json" "monitor search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -926,7 +1047,8 @@ GRAPHQL
 GRAPHQL
 )
         local detail_response
-        detail_response=$(nerdgraph_query "$detail_query")
+        detail_response=$(nerdgraph_query "$detail_query") \
+            || mark_incomplete "$account_id" "synthetics/monitors.json" "detail batch $batch_num (up to $ENTITY_FETCH_BATCH monitors) failed after retries"
 
         local batch_items
         batch_items=$(echo "$detail_response" | jq '[.data.actor.entities[] | select(. != null and .guid != null)]' 2>/dev/null || echo "[]")
@@ -990,7 +1112,7 @@ export_workloads_for_account() {
     log_info "  [Account $account_id] Exporting workloads..."
 
     # Phase 1 — discover GUIDs
-    local cursor="null"
+    local cursor="null" seen_cursors=""
     local all_guids="[]"
     local page=1
 
@@ -1018,7 +1140,7 @@ GRAPHQL
 )
         local response
         if ! response=$(nerdgraph_query "$query"); then
-            log_error "  [Account $account_id] Workload entitySearch failed after retries (page $page) — export is INCOMPLETE"
+            mark_incomplete "$account_id" "workloads/workloads.json" "workload search page $page failed after retries; later pages not read"
             break
         fi
 
@@ -1032,6 +1154,10 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "$account_id" "workloads/workloads.json" "workload search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -1062,7 +1188,8 @@ GRAPHQL
 GRAPHQL
 )
         local detail_response
-        detail_response=$(nerdgraph_query "$detail_query")
+        detail_response=$(nerdgraph_query "$detail_query") \
+            || mark_incomplete "$account_id" "workloads/workloads.json" "detail batch $batch_num (up to $ENTITY_FETCH_BATCH workloads) failed after retries"
 
         local batch_items
         batch_items=$(echo "$detail_response" | jq '[.data.actor.entities[] | select(. != null and .guid != null)]' 2>/dev/null || echo "[]")
@@ -1172,8 +1299,9 @@ GRAPHQL
                 | jq -s '[.[0][].guid] - [.[1][].guid] | length' 2>/dev/null || echo 0)
             log_debug "    Phase 3 complete: $(echo "$defs" | jq 'length') workload definitions, $unmatched workload(s) without one ($defs_failed failed)"
             [[ "$unmatched" -gt 0 ]] && log_warn "  [Account $account_id] $unmatched workload(s) exported WITHOUT entity queries or status rules (no definition returned)"
+            [[ $defs_failed -gt 0 ]] && mark_incomplete "$account_id" "workloads/workloads.json" "definition query failed for $defs_failed workload(s); they have no entity queries or status rules"
         else
-            log_warn "  [Account $account_id] Could not merge workload definitions — workloads exported WITHOUT entity queries or status rules"
+            mark_incomplete "$account_id" "workloads/workloads.json" "could not merge workload definitions; workloads have no entity queries or status rules"
         fi
     fi
 
@@ -1201,7 +1329,7 @@ export_service_levels_for_account() {
     # 2026-07-06). Two-phase pattern matches dashboards/synthetics/workloads.
 
     # Phase 1 — discover GUIDs via entitySearch
-    local cursor="null"
+    local cursor="null" seen_cursors=""
     local all_guids="[]"
     local page=1
     local query_failed=false
@@ -1245,6 +1373,11 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            log_error "  [Account $account_id] Service level entitySearch returned an already-used cursor (after page $page)"
+            query_failed=true
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -1312,6 +1445,7 @@ GRAPHQL
     total=$(count_json_array_file "$out_dir/indicators.json")
     if [[ "$query_failed" == "true" ]]; then
         log_error "  [Account $account_id] Exported $total service level indicators (INCOMPLETE — query failed)"
+        mark_incomplete "$account_id" "service_levels/indicators.json" "a search page or detail batch failed (see export.log); later ones not read"
         return 1
     fi
     log_ok "  [Account $account_id] Exported $total service level indicators"
@@ -1374,7 +1508,8 @@ export_ai_workflows() {
     local vars
     vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
     paged_connection "$query" "$vars" '.data.actor.account.aiWorkflows.workflows' entities aiWorkflows \
-        > "$outdir/aiWorkflows.json"
+        > "$outdir/aiWorkflows.json" \
+        || mark_incomplete "$account_id" "supplemental/aiWorkflows.json" "not every page was read (see export.log)"
     local count
     count=$(jq '.totalCount // (.entities | length) // 0' "$outdir/aiWorkflows.json")
     log_ok "    aiWorkflows: ${count} workflows"
@@ -1410,10 +1545,30 @@ export_ai_destinations() {
     local vars
     vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
     paged_connection "$query" "$vars" '.data.actor.account.aiNotifications.destinations' entities destinations \
-        > "$outdir/aiNotificationsDestinations.json"
+        > "$outdir/aiNotificationsDestinations.json" \
+        || mark_incomplete "$account_id" "supplemental/aiNotificationsDestinations.json" "not every page was read (see export.log)"
     local count
     count=$(jq '.totalCount // (.entities | length) // 0' "$outdir/aiNotificationsDestinations.json")
     log_ok "    destinations: ${count}"
+}
+
+# Run one account-scoped, unpaged NerdGraph query ($2, using $id) and write
+# the value at jq path $3 to file $4. $5 is the value to write when the query
+# returns nothing: an empty value of the file's usual shape, never null.
+# A query that fails after retries writes $5; a 200 that carries `errors` next
+# to partial data keeps that data. Both are recorded with mark_incomplete.
+supplemental_single_query() {
+    local account_id="$1" query="$2" path="$3" outfile="$4" empty="$5"
+    local vars response rc=0 reason
+    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
+    response=$(nerdgraph_query_vars "$query" "$vars") || rc=$?
+    echo "$response" | jq --argjson fallback "$empty" "${path} // \$fallback" > "$outfile" 2>/dev/null \
+        || echo "$empty" > "$outfile"
+    if [[ $rc -ne 0 ]]; then
+        reason=$(echo "$response" | jq -r '[.errors[]?.message] | unique | join("; ")' 2>/dev/null)
+        mark_incomplete "$account_id" "supplemental/$(basename "$outfile")" "query failed after retries${reason:+ ($reason)}"
+        return 1
+    fi
 }
 
 export_muting_rules() {
@@ -1451,11 +1606,8 @@ export_muting_rules() {
             }
         }
     ')
-    local vars
-    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.alerts.mutingRules' \
-        > "$outdir/alertsMutingRules.json"
+    supplemental_single_query "$account_id" "$query" '.data.actor.account.alerts.mutingRules' \
+        "$outdir/alertsMutingRules.json" '[]'
     local count
     count=$(jq 'length' "$outdir/alertsMutingRules.json" 2>/dev/null || echo 0)
     log_ok "    muting rules: ${count}"
@@ -1484,11 +1636,8 @@ export_drop_rules() {
             }
         }
     ')
-    local vars
-    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.nrqlDropRules.list' \
-        > "$outdir/nrqlDropRules.json"
+    supplemental_single_query "$account_id" "$query" '.data.actor.account.nrqlDropRules.list' \
+        "$outdir/nrqlDropRules.json" '{"rules":[]}'
     local count
     count=$(jq '.rules | length' "$outdir/nrqlDropRules.json" 2>/dev/null || echo 0)
     log_ok "    drop rules: ${count}"
@@ -1514,11 +1663,8 @@ export_log_configs() {
             }
         }
     ')
-    local vars
-    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.logConfigurations.parsingRules' \
-        > "$outdir/logConfigurations.json"
+    supplemental_single_query "$account_id" "$query" '.data.actor.account.logConfigurations.parsingRules' \
+        "$outdir/logConfigurations.json" '[]'
     local count
     count=$(jq 'length' "$outdir/logConfigurations.json" 2>/dev/null || echo 0)
     log_ok "    parsing rules: ${count}"
@@ -1566,11 +1712,8 @@ export_events_to_metrics() {
             }
         }
     ')
-    local vars
-    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.eventsToMetrics.allRules' \
-        > "$outdir/eventsToMetricsRules.json"
+    supplemental_single_query "$account_id" "$query" '.data.actor.account.eventsToMetrics.allRules' \
+        "$outdir/eventsToMetricsRules.json" '{"rules":[]}'
     local count
     count=$(jq '.rules | length' "$outdir/eventsToMetricsRules.json" 2>/dev/null || echo 0)
     log_ok "    E2M rules: ${count}"
@@ -1610,7 +1753,8 @@ export_entity_tags() {
     # {results: {entities, nextCursor}, count}).
     paged_connection "$query" "$vars" '.data.actor.entitySearch.results' entities entityTags \
         | jq '{results: ., count: (.entities | length)}' \
-        > "$outdir/entityTags.json"
+        > "$outdir/entityTags.json" \
+        || mark_incomplete "$account_id" "supplemental/entityTags.json" "not every page was read (see export.log)"
     local count
     count=$(jq '.count // (.results.entities | length) // 0' "$outdir/entityTags.json" 2>/dev/null || echo 0)
     log_ok "    tagged entities: ${count}"
@@ -1639,9 +1783,10 @@ export_entity_tags() {
 
 # Run an entitySearch across every page and print a JSON array of
 # {guid, name, type, domain, accountId, tags}. $1 = entity search query string.
-# On a failed page, prints what was collected so far and returns 1.
+# On a failed page or a repeated cursor, prints what was collected so far and
+# returns 1.
 entity_search_all() {
-    local search="$1" cursor="null" all="[]" page=1
+    local search="$1" cursor="null" all="[]" page=1 seen_cursors=""
     local query='query ($q: String!, $cursor: String) { actor { entitySearch(query: $q) {
         results(cursor: $cursor) { nextCursor entities { guid name type domain accountId tags { key values } } } } } }'
     while true; do
@@ -1655,6 +1800,11 @@ entity_search_all() {
         all=$(json_merge_arrays "$all" "$(echo "$response" | jq '.data.actor.entitySearch.results.entities // []' 2>/dev/null || echo '[]')")
         cursor=$(echo "$response" | jq '.data.actor.entitySearch.results.nextCursor // null' 2>/dev/null || echo null)
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            log_error "    entitySearch returned an already-used cursor (after page $page): $search"
+            echo "$all"
+            return 1
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -1686,9 +1836,10 @@ entity_details_batched() {
 # Page through an account-scoped result set that takes `cursor:` and returns
 # `nextCursor`. $1 = account id, $2 = query using $id and $cursor, $3 = jq path
 # to the result set, $4 = the field holding the items. Prints all items; on a
-# failed page, prints what was collected so far and returns 1.
+# failed page or a repeated cursor, prints what was collected so far and
+# returns 1.
 paged_account_list() {
-    local account_id="$1" query="$2" path="$3" field="$4" cursor="null" all="[]" page=1
+    local account_id="$1" query="$2" path="$3" field="$4" cursor="null" all="[]" page=1 seen_cursors=""
     while true; do
         local vars response
         vars=$(jq -nc --argjson id "$account_id" --argjson c "$cursor" '{id: $id, cursor: $c}')
@@ -1700,6 +1851,11 @@ paged_account_list() {
         all=$(json_merge_arrays "$all" "$(echo "$response" | jq "${path}.${field} // []" 2>/dev/null || echo '[]')")
         cursor=$(echo "$response" | jq "${path}.nextCursor // null" 2>/dev/null || echo null)
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            log_error "  [Account $account_id] ${field} query returned an already-used cursor (after page $page) — export is INCOMPLETE"
+            echo "$all"
+            return 1
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -1712,14 +1868,16 @@ paged_account_list() {
 # $4 list field (default entities); $5 label for logs. Prints the connection
 # with every page's items in $4, nextCursor null, other fields (totalCount…)
 # from the first page — so files keep the single-page shape they always had.
-# A failed page keeps what was fetched and logs "export is INCOMPLETE".
+# A failed page or a repeated cursor keeps what was fetched, logs "export is
+# INCOMPLETE" and returns 1 (the caller records it with mark_incomplete).
 paged_connection() {
     local query="$1" base_vars="$2" path="$3" field="${4:-entities}" label="${5:-$3}"
-    local cursor="null" all="[]" first="" page=1 response vars conn
+    local cursor="null" all="[]" first="" page=1 response vars conn failed=0 seen_cursors=""
     while true; do
         vars=$(jq -nc --argjson b "$base_vars" --argjson c "$cursor" '$b + {cursor: $c}')
         if ! response=$(nerdgraph_query_vars "$query" "$vars"); then
             log_error "    ${label} query failed (page $page) — export is INCOMPLETE"
+            failed=1
             break
         fi
         conn=$(echo "$response" | jq -c "${path} // {}" 2>/dev/null || echo '{}')
@@ -1727,13 +1885,19 @@ paged_connection() {
         all=$(json_merge_arrays "$all" "$(echo "$conn" | jq -c --arg f "$field" '.[$f] // []')")
         cursor=$(echo "$conn" | jq '.nextCursor // null' 2>/dev/null || echo null)
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            log_error "    ${label} query returned an already-used cursor (after page $page) — export is INCOMPLETE"
+            failed=1
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
     [[ -z "$first" ]] && first='{}'
     # Both values via stdin — argv is bounded by ARG_MAX (see json_merge_arrays).
     printf '%s\n%s\n' "$first" "$all" \
-        | jq -s --arg f "$field" '.[0] + {($f): .[1], nextCursor: null}'
+        | jq -s --arg f "$field" '.[0] + {($f): .[1], nextCursor: null}' || return 1
+    return "$failed"
 }
 
 # jq helper: first value of tag $k on an entity, or null.
@@ -1765,7 +1929,8 @@ export_translated_conditions() {
           expiration { closeViolationsOnExpiration expirationDuration openViolationOnExpiration }
         } } } } } }'
     local all
-    all=$(paged_account_list "$account_id" "$query" '.data.actor.account.alerts.asNrqlConditionsSearch' 'nrqlConditions')
+    all=$(paged_account_list "$account_id" "$query" '.data.actor.account.alerts.asNrqlConditionsSearch' 'nrqlConditions') \
+        || mark_incomplete "$account_id" "alerts/translated_conditions.json" "not every page was read (see export.log)"
     echo "$all" | jq '[.[] | select(.sourceProduct != "NRQL")]' > "$out_dir/translated_conditions.json" 2>/dev/null \
         || echo "[]" > "$out_dir/translated_conditions.json"
     local by_product
@@ -1785,8 +1950,12 @@ export_compound_conditions() {
           facetMatchingBehavior runbookUrl titleTemplate entityGuid
           componentConditions { alias id }
         } } } } } }'
-    paged_account_list "$account_id" "$query" '.data.actor.account.alerts.compoundConditions' 'items' \
-        | jq '.' > "$out_dir/compound_conditions.json" 2>/dev/null || echo "[]" > "$out_dir/compound_conditions.json"
+    # Not piped straight into jq: with pipefail a failed page would send the
+    # `|| echo "[]"` branch over the pages already read.
+    local all
+    all=$(paged_account_list "$account_id" "$query" '.data.actor.account.alerts.compoundConditions' 'items') \
+        || mark_incomplete "$account_id" "alerts/compound_conditions.json" "not every page was read (see export.log)"
+    echo "$all" | jq '.' > "$out_dir/compound_conditions.json" 2>/dev/null || echo "[]" > "$out_dir/compound_conditions.json"
     log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/compound_conditions.json") compound conditions"
 }
 
@@ -1811,14 +1980,14 @@ export_legacy_channels() {
     local rest_base="https://api.newrelic.com"
     [[ "$REGION" == "EU" ]] && rest_base="https://api.eu.newrelic.com"
     local all="[]" page=1 complete=true
-    while [[ $page -le 100 ]]; do
+    while [[ $page -le $LEGACY_CHANNEL_PAGE_CAP ]]; do
         local response http_code body items n
         response=$(curl -s --write-out "\n%{http_code}" -H "Api-Key: $API_KEY" \
             "${rest_base}/v2/alerts_channels.json?page=${page}" 2>>"$LOG_FILE") || true
         http_code=$(echo "$response" | tail -1)
         body=$(echo "$response" | sed '$d')
         if [[ "$http_code" != "200" ]]; then
-            log_warn "  [Account $account_id] Legacy channels: HTTP $http_code from REST v2 (page $page) — legacy channels incomplete"
+            mark_incomplete "$account_id" "alerts/legacy_channels.json" "HTTP $http_code from REST v2 on page $page; later pages not read"
             complete=false
             break
         fi
@@ -1829,6 +1998,16 @@ export_legacy_channels() {
         page=$((page + 1))
         sleep "$API_DELAY"
     done
+    if [[ $page -gt $LEGACY_CHANNEL_PAGE_CAP ]]; then
+        mark_incomplete "$account_id" "alerts/legacy_channels.json" "stopped at the ${LEGACY_CHANNEL_PAGE_CAP}-page limit of REST v2 channels; later pages not read"
+        complete=false
+    fi
+    # Channels are kept by policy, so channels of policies missing from an
+    # incomplete policies.json are missing here too.
+    if incomplete_has "$account_id" "alerts/policies.json"; then
+        mark_incomplete "$account_id" "alerts/legacy_channels.json" "policies.json is incomplete, so channels linked only to the missing policies are left out"
+        complete=false
+    fi
     local policy_ids
     policy_ids=$(jq -c '[.[].id | tostring]' "$out_dir/policies.json" 2>/dev/null || echo "[]")
     printf '%s\n' "$all" | jq --argjson pids "$policy_ids" --argjson complete "$complete" '
@@ -1910,7 +2089,7 @@ export_monitor_content() {
     fi
     local got
     got=$(echo "$content" | jq 'length' 2>/dev/null || echo 0)
-    [[ $failed -gt 0 ]] && log_warn "  [Account $account_id] $failed monitor(s) exported WITHOUT steps/script"
+    [[ $failed -gt 0 ]] && mark_incomplete "$account_id" "synthetics/monitors.json" "steps/script query failed for $failed monitor(s); they are exported without them"
     log_ok "  [Account $account_id] Added steps/scripts to $got of $n monitor(s)"
 }
 
@@ -1923,7 +2102,7 @@ export_private_locations() {
     # (synthetics.privateLocations exists in the schema but does not resolve.)
     local found
     found=$(entity_search_all "type = 'PRIVATE_LOCATION' AND accountId = ${account_id}") \
-        || log_warn "  [Account $account_id] Private location search incomplete"
+        || mark_incomplete "$account_id" "synthetics/private_locations.json" "not every search page was read (see export.log)"
     printf '%s\n' "$found" | jq "${JQ_TAG_DEF}"' map({guid, name, accountId,
             locationId: tag("locationId"), minionCount: tag("minionCount"),
             shared: tag("shared"), verifiedScriptExecution: tag("verifiedScriptExecution"),
@@ -1939,10 +2118,10 @@ export_secure_credentials() {
     # through any API and are never requested.
     local found guids details
     found=$(entity_search_all "type = 'SECURE_CRED' AND accountId = ${account_id}") \
-        || log_warn "  [Account $account_id] Secure credential search incomplete"
+        || mark_incomplete "$account_id" "synthetics/secure_credentials.json" "not every search page was read (see export.log)"
     guids=$(echo "$found" | jq -c '[.[].guid]')
     details=$(entity_details_batched "$guids" 'guid name accountId ... on SecureCredentialEntity { secureCredentialId description updatedAt }') \
-        || log_warn "  [Account $account_id] Secure credential details incomplete"
+        || mark_incomplete "$account_id" "synthetics/secure_credentials.json" "a detail batch failed after retries"
     printf '%s\n' "$details" | jq 'map({guid, name, accountId, secureCredentialId, description, updatedAt})' \
         > "$out_dir/secure_credentials.json" 2>/dev/null || echo "[]" > "$out_dir/secure_credentials.json"
     log_ok "  [Account $account_id] Exported $(count_json_array_file "$out_dir/secure_credentials.json") secure credential names"
@@ -1957,12 +2136,12 @@ export_monitor_downtimes() {
     # covered monitors are MANAGES relationships (downtime → monitor).
     local found guids details
     found=$(entity_search_all "type = 'MONITOR_DOWNTIME' AND accountId = ${account_id}") \
-        || log_warn "  [Account $account_id] Monitor downtime search incomplete"
+        || mark_incomplete "$account_id" "synthetics/downtimes.json" "not every search page was read (see export.log)"
     guids=$(echo "$found" | jq -c '[.[].guid]')
     details=$(entity_details_batched "$guids" 'guid name accountId tags { key values }
         relatedEntities(filter: { relationshipTypes: { include: [MANAGES] } }) {
           results { source { guid } target { guid } } }') \
-        || log_warn "  [Account $account_id] Monitor downtime details incomplete"
+        || mark_incomplete "$account_id" "synthetics/downtimes.json" "a detail batch failed after retries"
     printf '%s\n' "$details" | jq "${JQ_TAG_DEF}"' map(.guid as $g | {guid, name, accountId,
             type: tag("type"), weekDay: tag("weekDay"), startTime: tag("startTime"),
             endTime: tag("endTime"), timezone: tag("timezone"),
@@ -1975,7 +2154,7 @@ export_monitor_downtimes() {
 export_data_partitions() {
     local account_id="$1" outdir="$2"
     log_info "  → logConfigurations.dataPartitionRules"
-    local query vars
+    local query
     query=$(account_scoped_query "$account_id" '
         logConfigurations {
             dataPartitionRules {
@@ -1984,10 +2163,8 @@ export_data_partitions() {
             }
         }
     ')
-    vars=$(jq -nc --argjson id "$account_id" '{id: $id}')
-    nerdgraph_query_vars "$query" "$vars" \
-        | jq '.data.actor.account.logConfigurations.dataPartitionRules // []' \
-        > "$outdir/logDataPartitionRules.json" 2>/dev/null || echo "[]" > "$outdir/logDataPartitionRules.json"
+    supplemental_single_query "$account_id" "$query" '.data.actor.account.logConfigurations.dataPartitionRules' \
+        "$outdir/logDataPartitionRules.json" '[]'
     log_ok "    data partition rules: $(jq 'length' "$outdir/logDataPartitionRules.json" 2>/dev/null || echo 0)"
 }
 
@@ -2018,7 +2195,7 @@ export_log_obfuscation() {
             _error: ([.errors[]?.message] | unique | join("; ") | if . == "" then "query failed" else . end)}' \
             > "$outdir/logObfuscation.json" 2>/dev/null \
             || echo '{"expressions":[],"rules":[],"_error":"query failed"}' > "$outdir/logObfuscation.json"
-        log_warn "    obfuscation: not readable — $(jq -r '._error' "$outdir/logObfuscation.json" 2>/dev/null)"
+        mark_incomplete "$account_id" "supplemental/logObfuscation.json" "not readable: $(jq -r '._error' "$outdir/logObfuscation.json" 2>/dev/null)"
     fi
     log_ok "    obfuscation rules: $(jq '.rules | length' "$outdir/logObfuscation.json" 2>/dev/null || echo 0), expressions: $(jq '.expressions | length' "$outdir/logObfuscation.json" 2>/dev/null || echo 0)"
 }
@@ -2037,7 +2214,7 @@ export_pipeline_cloud_rules() {
           id name type
           ... on EntityManagementPipelineCloudRuleEntity { description enabled nrql scope { id type } }
         } } } } }'
-    local cursor="null" all="[]" page=1 err=""
+    local cursor="null" all="[]" page=1 err="" seen_cursors=""
     while true; do
         local vars response
         vars=$(jq -nc --argjson c "$cursor" '{q: "type = '"'"'PIPELINE_CLOUD_RULE'"'"'", cursor: $c}')
@@ -2049,6 +2226,10 @@ export_pipeline_cloud_rules() {
         all=$(json_merge_arrays "$all" "$(echo "$response" | jq '.data.actor.entityManagement.entitySearch.entities // []' 2>/dev/null || echo '[]')")
         cursor=$(echo "$response" | jq '.data.actor.entityManagement.entitySearch.nextCursor // null' 2>/dev/null || echo null)
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            err="search returned an already-used cursor after page $page"
+            break
+        fi
         page=$((page + 1))
         sleep "$API_DELAY"
     done
@@ -2056,7 +2237,7 @@ export_pipeline_cloud_rules() {
         { rules: [ .[] | select((.scope.id // "" | tostring) == $aid) ] }
         + (if $err == "" then {} else {_error: $err} end)' \
         > "$outdir/pipelineCloudRules.json" 2>/dev/null || echo '{"rules":[]}' > "$outdir/pipelineCloudRules.json"
-    [[ -n "$err" ]] && log_warn "    pipeline cloud rules: not readable — $err"
+    [[ -n "$err" ]] && mark_incomplete "$account_id" "supplemental/pipelineCloudRules.json" "not readable: $err"
     log_ok "    pipeline cloud rules: $(jq '.rules | length' "$outdir/pipelineCloudRules.json" 2>/dev/null || echo 0)"
 }
 
@@ -2065,12 +2246,13 @@ export_key_transactions() {
     local account_id="$1" outdir="$2"
     log_info "  → keyTransactions"
     local found guids details
-    found=$(entity_search_all "type = 'KEY_TRANSACTION' AND accountId = ${account_id}") || log_warn "    key transaction search incomplete"
+    found=$(entity_search_all "type = 'KEY_TRANSACTION' AND accountId = ${account_id}") \
+        || mark_incomplete "$account_id" "supplemental/keyTransactions.json" "not every search page was read (see export.log)"
     guids=$(echo "$found" | jq -c '[.[].guid]')
     # apdexTarget etc. are on KeyTransactionEntity only, not on the search outline.
     details=$(entity_details_batched "$guids" 'guid name accountId
         ... on KeyTransactionEntity { apdexTarget browserApdexTarget metricName application { guid entity { name } } }') \
-        || log_warn "    key transaction details incomplete"
+        || mark_incomplete "$account_id" "supplemental/keyTransactions.json" "a detail batch failed after retries"
     printf '%s\n' "$details" | jq 'map({guid, name, accountId, metricName, apdexTarget, browserApdexTarget,
             applicationGuid: .application.guid, applicationName: .application.entity.name})' \
         > "$outdir/keyTransactions.json" 2>/dev/null || echo "[]" > "$outdir/keyTransactions.json"
@@ -2082,13 +2264,14 @@ export_browser_apps() {
     local account_id="$1" outdir="$2"
     log_info "  → browserApplications"
     local found guids details
-    found=$(entity_search_all "domain = 'BROWSER' AND type = 'APPLICATION' AND accountId = ${account_id}") || log_warn "    browser app search incomplete"
+    found=$(entity_search_all "domain = 'BROWSER' AND type = 'APPLICATION' AND accountId = ${account_id}") \
+        || mark_incomplete "$account_id" "supplemental/browserApplications.json" "not every search page was read (see export.log)"
     guids=$(echo "$found" | jq -c '[.[].guid]')
     details=$(entity_details_batched "$guids" 'guid name accountId tags { key values }
         ... on BrowserApplicationEntity { applicationId servingApmApplicationId agentInstallType
             settings { apdexTarget }
             browserSettings { browserMonitoring { distributedTracing { enabled } loader } } }') \
-        || log_warn "    browser app details incomplete"
+        || mark_incomplete "$account_id" "supplemental/browserApplications.json" "a detail batch failed after retries"
     printf '%s\n' "$details" | jq '.' > "$outdir/browserApplications.json" 2>/dev/null || echo "[]" > "$outdir/browserApplications.json"
     log_ok "    browser applications: $(jq 'length' "$outdir/browserApplications.json" 2>/dev/null || echo 0)"
 }
@@ -2111,6 +2294,8 @@ export_users() {
         log_warn "Could not discover organization ID — skipping RBAC export"
         echo "[]" > "$OUTPUT_DIR/_rbac/users.json"
         echo "[]" > "$OUTPUT_DIR/_rbac/groups.json"
+        mark_incomplete "" "_rbac/users.json" "organization ID could not be read; users not exported"
+        mark_incomplete "" "_rbac/groups.json" "organization ID could not be read; groups not exported"
         return
     fi
     log_debug "  Organization ID: $org_id"
@@ -2128,7 +2313,8 @@ export_users() {
 GRAPHQL
 )
     local domains_response
-    domains_response=$(nerdgraph_query "$domains_query")
+    domains_response=$(nerdgraph_query "$domains_query") \
+        || mark_incomplete "" "_rbac/users.json" "authentication domain query failed after retries; users not exported"
     local domain_ids
     domain_ids=$(echo "$domains_response" | jq -r '[.data.customerAdministration.authenticationDomains.items[].id // empty]' 2>/dev/null || echo "[]")
     local domain_count
@@ -2138,7 +2324,7 @@ GRAPHQL
     # --- Users (per domain, paginated) ---
     local all_users="[]"
     for domain_id in $(echo "$domain_ids" | jq -r '.[]' 2>/dev/null); do
-        local cursor="null"
+        local cursor="null" seen_cursors="" page=1
         while true; do
             local cursor_arg=""
             [[ "$cursor" != "null" ]] && cursor_arg=", cursor: $cursor"
@@ -2156,7 +2342,10 @@ GRAPHQL
 GRAPHQL
 )
             local response
-            response=$(nerdgraph_query "$query")
+            if ! response=$(nerdgraph_query "$query"); then
+                mark_incomplete "" "_rbac/users.json" "user page $page of authentication domain $domain_id failed after retries; later pages not read"
+                break
+            fi
 
             local page_items next_cursor
             page_items=$(echo "$response" | jq '.data.customerAdministration.users.items // []' 2>/dev/null || echo "[]")
@@ -2166,6 +2355,11 @@ GRAPHQL
 
             cursor="$next_cursor"
             [[ "$cursor" == "null" ]] && break
+            if cursor_repeated seen_cursors "$cursor"; then
+                mark_incomplete "" "_rbac/users.json" "user search of authentication domain $domain_id returned an already-used cursor after page $page; later pages not read"
+                break
+            fi
+            page=$((page + 1))
             sleep "$API_DELAY"
         done
     done
@@ -2177,7 +2371,7 @@ GRAPHQL
 
     # --- Groups ---
     log_info "  Exporting user groups..."
-    local cursor="null"
+    local cursor="null" seen_cursors="" page=1
     local all_groups="[]"
     while true; do
         local cursor_arg=""
@@ -2196,7 +2390,10 @@ GRAPHQL
 GRAPHQL
 )
         local response
-        response=$(nerdgraph_query "$query")
+        if ! response=$(nerdgraph_query "$query"); then
+            mark_incomplete "" "_rbac/groups.json" "group page $page failed after retries; later pages not read"
+            break
+        fi
 
         local page_items next_cursor
         page_items=$(echo "$response" | jq '.data.customerAdministration.groups.items // []' 2>/dev/null || echo "[]")
@@ -2206,6 +2403,11 @@ GRAPHQL
 
         cursor="$next_cursor"
         [[ "$cursor" == "null" ]] && break
+        if cursor_repeated seen_cursors "$cursor"; then
+            mark_incomplete "" "_rbac/groups.json" "group search returned an already-used cursor after page $page; later pages not read"
+            break
+        fi
+        page=$((page + 1))
         sleep "$API_DELAY"
     done
 
@@ -2237,10 +2439,11 @@ run_nrql() {
 }
 GRAPHQL
 )
-    local response
-    response=$(nerdgraph_query "$query")
+    local response rc=0
+    response=$(nerdgraph_query "$query") || rc=$?
     echo "$response" | jq '.data.actor.account.nrql.results // []' > "$output_file" 2>/dev/null \
         || echo "[]" > "$output_file"
+    [[ $rc -eq 0 ]] || mark_incomplete "$account_id" "_usage_analytics/$(basename "$output_file")" "NRQL query failed after retries"
 }
 
 generate_analytics_for_account() {
@@ -2421,6 +2624,9 @@ generate_manifest() {
     # files[]. The legacy fields (schema_version, export_timestamp,
     # statistics, etc.) are kept so any consumer of the v1.0.1 schema
     # still works — this manifest is a strict superset.
+    # export_complete / incomplete: here a list of {account, detail} objects
+    # for the whole run; create_account_archive turns it into each account's
+    # own list of strings. This combined manifest is never shipped.
     jq -n \
         --arg schema_version "$SCHEMA_VERSION" \
         --arg tool_version "$SCRIPT_VERSION" \
@@ -2457,6 +2663,7 @@ generate_manifest() {
         --argjson account_stats "$account_stats" \
         --argjson accounts "$accounts_data" \
         --argjson files "$files_json" \
+        --argjson incomplete "$(incomplete_json)" \
         '{
             schema_version: $schema_version,
             version: $schema_version,
@@ -2466,6 +2673,8 @@ generate_manifest() {
             exportedAt: $export_timestamp,
             export_end_timestamp: $export_end_timestamp,
             export_duration_seconds: $duration,
+            export_complete: ($incomplete | length == 0),
+            incomplete: $incomplete,
             source_system: {
                 platform: "New Relic",
                 region: $region,
@@ -2523,7 +2732,23 @@ generate_summary() {
 **Export Completed:** ${export_end_time}
 **Tool Version:** ${SCRIPT_VERSION}
 **Region:** ${REGION}
+"
+    if [[ ${#INCOMPLETE_ITEMS[@]} -eq 0 ]]; then
+        summary_lines+="**Export Status:** Complete
+"
+    else
+        summary_lines+="**Export Status:** INCOMPLETE — ${#INCOMPLETE_ITEMS[@]} problem(s); the data below could not be read in full
 
+## Incomplete Data
+
+"
+        local entry
+        for entry in "${INCOMPLETE_ITEMS[@]}"; do
+            summary_lines+="- ${entry#*$'\t'}
+"
+        done
+    fi
+    summary_lines+="
 ## Accounts Exported
 
 "
@@ -2704,6 +2929,8 @@ create_account_archive() {
         (.statistics[$aid] // {}) as $st
         | (.supplemental.statistics[$aid] // {}) as $sst
         | .statistics = { ($aid): $st }
+        | .incomplete = [(.incomplete // [])[] | select(.account == null or .account == $aid) | .detail]
+        | .export_complete = (.incomplete | length == 0)
         | .counts = $st
         | .source_system.account_ids = [$aid]
         | .accounts = ((.accounts // []) | map(select((.id | tostring) == $aid)))
@@ -2777,6 +3004,12 @@ ${BOLD}SUPPLEMENTAL OBJECT TYPES (opt in; all included by --all):${NC}
   --tag-value VALUE       entity-tag filter value (default: migration)
 
 ${BOLD}OTHER:${NC}
+  --estimate              Count what the export would collect for the chosen
+                          accounts and types, print the counts and an approximate
+                          request total, then exit. Collects nothing and writes
+                          no archive. It still calls the New Relic API (a few
+                          small count queries per account) and still needs the
+                          API key. With no type flags it counts the 5 core types.
   --anonymize             Also produce a SHA-256 masked archive (for sharing)
   --output-dir DIR        Custom working directory (default: system temp)
   --debug                 Verbose logging
@@ -2795,6 +3028,9 @@ ${BOLD}EXAMPLES:${NC}
   # EU region with anonymized archive
   $0 --api-key "NRAK-XXX" --accounts "1234567" --all --region EU --anonymize
 
+  # Size an export first: counts only, nothing collected
+  $0 --api-key "NRAK-XXX" --accounts "1234567" --all --estimate
+
 ${BOLD}REQUIREMENTS:${NC}
   bash 3.2+, curl, jq, tar
   Network access to https://api.newrelic.com/graphql (US) or https://api.eu.newrelic.com/graphql (EU)
@@ -2802,6 +3038,14 @@ ${BOLD}REQUIREMENTS:${NC}
 ${BOLD}OUTPUT:${NC}
   Produces: dma_export_newrelic_YYYYMMDDTHHMMSSZ.tar.gz
   Upload this archive to the DMA New Relic App in your Dynatrace tenant.
+
+${BOLD}EXIT CODES:${NC}
+  0   Export complete
+  1   Bad arguments, missing tools, or the accounts could not be discovered
+  ${EXIT_AUTH_FAILED}   New Relic rejected the API key (HTTP 401/403); nothing exported, no archive
+  ${EXIT_INCOMPLETE}   Archives written, but some data could not be read: the run ends with
+      "Export finished with problems" and the list, and each manifest has
+      "export_complete": false and the problems in "incomplete"
 EOF
 }
 
@@ -2810,9 +3054,9 @@ parse_args() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --api-key)        API_KEY="$2"; shift 2 ;;
-            --region)         REGION="$(to_upper "$2")"; REGION_EXPLICIT=true; shift 2 ;;
-            --accounts)       IFS=',' read -ra ACCOUNT_IDS <<< "$2"; shift 2 ;;
+            --api-key)        require_value "$@"; API_KEY="$2"; shift 2 ;;
+            --region)         require_value "$@"; REGION="$(to_upper "$2")"; REGION_EXPLICIT=true; shift 2 ;;
+            --accounts)       require_value "$@"; set_account_ids "--accounts" "$2"; shift 2 ;;
             --all)            EXPORT_DASHBOARDS=true; EXPORT_ALERTS=true;
                               EXPORT_SYNTHETICS=true; EXPORT_WORKLOADS=true;
                               EXPORT_SERVICE_LEVELS=true;
@@ -2874,10 +3118,11 @@ parse_args() {
                                     EXPORT_DATA_PARTITIONS=false; EXPORT_LOG_OBFUSCATION=false;
                               EXPORT_PIPELINE_CLOUD_RULES=false; EXPORT_KEY_TRANSACTIONS=false;
                               EXPORT_BROWSER_APPS=false; shift ;;
-            --tag-key)        ENTITY_TAG_KEY="$2"; shift 2 ;;
-            --tag-value)      ENTITY_TAG_VALUE="$2"; shift 2 ;;
+            --tag-key)        require_value "$@"; ENTITY_TAG_KEY="$2"; shift 2 ;;
+            --tag-value)      require_value "$@"; ENTITY_TAG_VALUE="$2"; shift 2 ;;
+            --estimate)       ESTIMATE=true; shift ;;
             --anonymize)      ANONYMIZE=true; shift ;;
-            --output-dir)     OUTPUT_DIR="$2"; shift 2 ;;
+            --output-dir)     require_value "$@"; OUTPUT_DIR="$2"; shift 2 ;;
             --debug)          DEBUG=true; shift ;;
             --help|-h)        usage; exit 0 ;;
             *)                log_error "Unknown argument: $1"; echo ""; usage; exit 1 ;;
@@ -2885,11 +3130,49 @@ parse_args() {
     done
 }
 
+# require_value FLAG [VALUE...] — called with parse_args' remaining arguments.
+# Stops with an error when the value-taking FLAG is the last argument, or its
+# "value" is empty or another option (starts with "-"). Without this, a flag
+# given last made `shift 2` fail on a 1-element list; bash then shifts
+# nothing, so the parse loop never ended and the script hung.
+require_value() {
+    if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        print_color "$RED" "ERROR: $1 needs a value" >&2
+        exit 1
+    fi
+}
+
+# set_account_ids SOURCE LIST — sets ACCOUNT_IDS from a comma-separated LIST
+# (from --accounts or NEW_RELIC_ACCOUNT_ID, named by SOURCE in errors). Each
+# item is trimmed and empty items are dropped, so "123, 456" gives 123 and
+# 456. The ids end up in file names, archive names and NerdGraph queries, so
+# anything that is not all digits is refused, as is a list with no ids.
+set_account_ids() {
+    local source="$1" item
+    local -a items
+    ACCOUNT_IDS=()
+    IFS=',' read -ra items <<< "$2"
+    for item in ${items[@]+"${items[@]}"}; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [[ -z "$item" ]] && continue
+        if [[ ! "$item" =~ ^[0-9]+$ ]]; then
+            print_color "$RED" "ERROR: $source: account id '$item' is not a number" >&2
+            exit 1
+        fi
+        ACCOUNT_IDS+=("$item")
+    done
+    if [[ ${#ACCOUNT_IDS[@]} -eq 0 ]]; then
+        print_color "$RED" "ERROR: $source has no account ids (got: '$2')" >&2
+        exit 1
+    fi
+}
+
 validate_args() {
     [[ -z "$API_KEY" ]] && API_KEY="${NEW_RELIC_USER_API_KEY:-}"
 
   if [[ ${#ACCOUNT_IDS[@]} -eq 0 && -n "${NEW_RELIC_ACCOUNT_ID:-}" ]]; then
-        IFS=',' read -ra ACCOUNT_IDS <<< "$NEW_RELIC_ACCOUNT_ID"
+        set_account_ids "NEW_RELIC_ACCOUNT_ID" "$NEW_RELIC_ACCOUNT_ID"
   fi
 
   if [[ "$REGION_EXPLICIT" != "true" && -n "${NEW_RELIC_REGION:-}" ]]; then
@@ -2908,6 +3191,9 @@ validate_args() {
         print_color "$RED" "ERROR: --region must be US or EU (got: $REGION)"
         exit 1
     fi
+
+    # An estimate writes nothing: no output directory, no log file.
+    [[ "$ESTIMATE" == "true" ]] && return 0
 
     if [[ -z "$OUTPUT_DIR" ]]; then
         OUTPUT_DIR="/tmp/dma_newrelic_export_$(date +%s)"
@@ -2948,6 +3234,193 @@ write_environment_info() {
 }
 
 # =============================================================================
+# RUN OUTCOME
+# =============================================================================
+
+# Print the run's headline: "Export complete!", or, when mark_incomplete
+# recorded anything, "Export finished with problems" and the list.
+print_export_outcome() {
+    if [[ ${#INCOMPLETE_ITEMS[@]} -eq 0 ]]; then
+        print_color "$GREEN" "${BOLD}Export complete!${NC}"
+        return 0
+    fi
+    print_color "$YELLOW" "${BOLD}Export finished with problems${NC}${YELLOW} — ${#INCOMPLETE_ITEMS[@]} item(s) could not be read in full:"
+    local entry
+    for entry in "${INCOMPLETE_ITEMS[@]}"; do
+        print_color "$YELLOW" "    • ${entry#*$'\t'}"
+    done
+    print_color "$YELLOW" "  The archives are missing this data; their manifests say \"export_complete\": false."
+    print_color "$YELLOW" "  Check the log, fix the cause and run the export again before you upload, if you can."
+    print_color "$YELLOW" "  Exit code: $EXIT_INCOMPLETE"
+}
+
+# =============================================================================
+# ESTIMATE (--estimate)
+# =============================================================================
+# Counts what an export would collect, per account, and prints the counts with
+# an approximate request total. Nothing is collected: no object details are
+# fetched, and no output directory, log file or archive is written.
+#
+# Every count is its own small query, so a query NerdGraph rejects leaves that
+# one count "unknown" and does not hide the others. An unknown count is never
+# shown as 0 and is left out of the request total.
+
+# Items per list page assumed by the request estimate. The export does not set a
+# page size; this is NerdGraph's usual default, so the total is approximate.
+readonly ESTIMATE_PAGE_SIZE=200
+
+EST_RESULT=""          # set by estimate_count: an integer, or "unknown"
+EST_CALLS=0            # API requests this estimate itself made
+EST_REQ_TOTAL=0        # approximate export requests, known counts only
+EST_UNKNOWN=0          # counts that could not be read
+
+# ceil_div A B — A divided by B, rounded up.
+ceil_div() { echo $(( ($1 + $2 - 1) / $2 )); }
+
+# est_pages N — list requests for N items: one per page, and at least one,
+# because the export always asks once even when the list is empty.
+est_pages() {
+    local pages
+    pages=$(ceil_div "$1" "$ESTIMATE_PAGE_SIZE")
+    [[ "$pages" -lt 1 ]] && pages=1
+    echo "$pages"
+}
+
+# estimate_count QUERY JQ_PATH — sets EST_RESULT to the integer at JQ_PATH in
+# the response to QUERY, or to "unknown" when the query failed or the field is
+# absent. A rejected API key stops the run. Sets a global, not a $() result, so
+# EST_CALLS survives the call.
+estimate_count() {
+    local query="$1" path="$2" response rc=0 n
+    EST_CALLS=$((EST_CALLS + 1))
+    response=$(nerdgraph_query "$query") || rc=$?
+    stop_if_auth_failed "$rc"
+    n=$(echo "$response" | jq -r "$path // empty" 2>/dev/null)
+    if [[ "$n" =~ ^[0-9]+$ ]]; then EST_RESULT="$n"; else EST_RESULT="unknown"; fi
+    sleep "$API_DELAY"
+}
+
+# estimate_add LABEL COUNT REQUESTS — print one row and add to the totals.
+estimate_add() {
+    local label="$1" count="$2" requests="$3"
+    printf '  %-36s %9s %14s\n' "$label" "$count" "$requests"
+    if [[ "$count" == "unknown" ]]; then
+        EST_UNKNOWN=$((EST_UNKNOWN + 1))
+    elif [[ "$requests" =~ ^[0-9]+$ ]]; then
+        EST_REQ_TOTAL=$((EST_REQ_TOTAL + requests))
+    fi
+}
+
+# estimate_entities LABEL ENTITY_TYPE ACCOUNT_ID [EXTRA_BATCH]
+# Entity-based types: one entitySearch to list the GUIDs, then details in
+# batches of ENTITY_FETCH_BATCH. EXTRA_BATCH adds one more pass in batches of
+# that size (workload definitions, fetched WORKLOAD_DEF_BATCH at a time).
+estimate_entities() {
+    local label="$1" etype="$2" account_id="$3" extra="${4:-0}" n req
+    estimate_count "{ actor { entitySearch(query: \"type = '${etype}' AND accountId = ${account_id}\") { count } } }" \
+        '.data.actor.entitySearch.count'
+    n="$EST_RESULT"
+    if [[ "$n" == "unknown" ]]; then estimate_add "$label" "unknown" "unknown"; return 0; fi
+    req=$(( $(est_pages "$n") + $(ceil_div "$n" "$ENTITY_FETCH_BATCH") ))
+    [[ "$extra" -gt 0 ]] && req=$(( req + $(ceil_div "$n" "$extra") ))
+    estimate_add "$label" "$n" "$req"
+}
+
+# estimate_alert_list LABEL ACCOUNT_ID FIELD PASSES
+# One alerts list, counted through its totalCount. PASSES is how many times the
+# export walks the list (the conditions are walked twice: as NRQL conditions
+# and again as the translated, non-NRQL ones).
+estimate_alert_list() {
+    local label="$1" account_id="$2" field="$3" passes="$4" n
+    estimate_count "{ actor { account(id: ${account_id}) { alerts { ${field} { totalCount } } } } }" \
+        ".data.actor.account.alerts.${field}.totalCount"
+    n="$EST_RESULT"
+    if [[ "$n" == "unknown" ]]; then estimate_add "$label" "unknown" "unknown"; return 0; fi
+    estimate_add "$label" "$n" "$(( $(est_pages "$n") * passes ))"
+}
+
+# Without a type flag the estimate covers the 5 core types, so a bare
+# `--estimate` answers "how big is a normal export".
+estimate_default_types() {
+    local flag
+    for flag in EXPORT_DASHBOARDS EXPORT_ALERTS EXPORT_SYNTHETICS EXPORT_WORKLOADS \
+                EXPORT_SERVICE_LEVELS EXPORT_AI_WORKFLOWS EXPORT_AI_DESTINATIONS \
+                EXPORT_MUTING_RULES EXPORT_DROP_RULES EXPORT_LOG_CONFIGS \
+                EXPORT_LOOKUP_TABLES EXPORT_EVENTS_TO_METRICS EXPORT_ENTITY_TAGS \
+                EXPORT_DATA_PARTITIONS EXPORT_LOG_OBFUSCATION EXPORT_PIPELINE_CLOUD_RULES \
+                EXPORT_KEY_TRANSACTIONS EXPORT_BROWSER_APPS; do
+        [[ "${!flag}" == "true" ]] && return 0
+    done
+    EXPORT_DASHBOARDS=true; EXPORT_ALERTS=true; EXPORT_SYNTHETICS=true
+    EXPORT_WORKLOADS=true; EXPORT_SERVICE_LEVELS=true
+}
+
+estimate_account() {
+    local account_id="$1"
+    echo ""
+    print_color "$CYAN" "  Account ${BOLD}${account_id}${NC}"
+    printf '  %-36s %9s %14s\n' "Type" "Count" "Requests (~)"
+    [[ "$EXPORT_DASHBOARDS" == "true" ]] && estimate_entities "Dashboards" "DASHBOARD" "$account_id"
+    if [[ "$EXPORT_ALERTS" == "true" ]]; then
+        estimate_alert_list "Alert policies" "$account_id" "policiesSearch" 1
+        # asNrqlConditionsSearch counts every condition, whatever its source.
+        estimate_alert_list "Alert conditions (all types)" "$account_id" "asNrqlConditionsSearch" 2
+        estimate_alert_list "Compound conditions" "$account_id" "compoundConditions" 1
+    fi
+    [[ "$EXPORT_SYNTHETICS" == "true" ]] && estimate_entities "Synthetic monitors" "MONITOR" "$account_id"
+    [[ "$EXPORT_WORKLOADS" == "true" ]] && estimate_entities "Workloads" "WORKLOAD" "$account_id" "$WORKLOAD_DEF_BATCH"
+    [[ "$EXPORT_SERVICE_LEVELS" == "true" ]] && estimate_entities "Service levels" "SERVICE_LEVEL" "$account_id"
+    local n
+    if [[ "$EXPORT_AI_WORKFLOWS" == "true" ]]; then
+        estimate_count "{ actor { account(id: ${account_id}) { aiWorkflows { workflows(filters: {}) { totalCount } } } } }" \
+            '.data.actor.account.aiWorkflows.workflows.totalCount'
+        n="$EST_RESULT"
+        if [[ "$n" == "unknown" ]]; then estimate_add "AI workflows" "unknown" "unknown"
+        else estimate_add "AI workflows" "$n" "$(est_pages "$n")"; fi
+    fi
+    if [[ "$EXPORT_AI_DESTINATIONS" == "true" ]]; then
+        estimate_count "{ actor { account(id: ${account_id}) { aiNotifications { destinations { totalCount } } } } }" \
+            '.data.actor.account.aiNotifications.destinations.totalCount'
+        n="$EST_RESULT"
+        if [[ "$n" == "unknown" ]]; then estimate_add "AI notification destinations" "unknown" "unknown"
+        else estimate_add "AI notification destinations" "$n" "$(est_pages "$n")"; fi
+    fi
+    # --usage runs a fixed set of 4 NRQL queries per account.
+    [[ "$INCLUDE_USAGE" == "true" ]] && estimate_add "Usage analytics (--usage)" "-" "4"
+    return 0
+}
+
+run_estimate() {
+    estimate_default_types
+    print_header "$SCRIPT_NAME v${SCRIPT_VERSION} — estimate"
+    log_info "Region:   $REGION"
+    log_info "Endpoint: $GRAPHQL_ENDPOINT"
+    log_info "Counting only: nothing is collected and no archive is written."
+    [[ ${#ACCOUNT_IDS[@]} -eq 0 ]] && discover_account_ids
+
+    local account_id
+    for account_id in "${ACCOUNT_IDS[@]}"; do
+        estimate_account "$account_id"
+    done
+
+    echo ""
+    print_color "$WHITE" "  Approximate export requests: ${BOLD}${EST_REQ_TOTAL}${NC}${WHITE} (known counts only)"
+    if [[ "$EST_UNKNOWN" -gt 0 ]]; then
+        print_color "$YELLOW" "  ${EST_UNKNOWN} count(s) could not be read and are shown as unknown; they are not in the total."
+    fi
+    echo ""
+    echo "  Notes"
+    echo "  - Requests are approximate. They assume ${ESTIMATE_PAGE_SIZE} items per list page and count the"
+    echo "    main collection calls only: legacy channels, monitor content and downtimes, entity"
+    echo "    tags and the other supplemental types are not counted."
+    echo "  - Run time is not estimated: it depends on how fast the API answers."
+    echo "  - This estimate made ${EST_CALLS} API request(s) itself. It collected no configuration."
+    [[ "$INCLUDE_RBAC" == "true" ]] && echo "  - --rbac adds user and group queries that are not counted here."
+    [[ "$EXPORT_SYNTHETIC_SCRIPTS" == "true" ]] && echo "  - --synthetic-scripts adds one request per scripted monitor, not counted here."
+    return 0
+}
+
+# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -2956,6 +3429,12 @@ main() {
     parse_args "$@"
     check_prerequisites
     validate_args
+
+    # --estimate: count and exit before any output directory, log or archive.
+    if [[ "$ESTIMATE" == "true" ]]; then
+        run_estimate
+        return $?
+    fi
 
     print_header "$SCRIPT_NAME v${SCRIPT_VERSION}"
 
@@ -3019,7 +3498,7 @@ main() {
     done
 
     echo ""
-    print_color "$GREEN" "${BOLD}Export complete!${NC}"
+    print_export_outcome
     print_color "$WHITE" "  ${#account_archives[@]} per-account archive(s) — one per New Relic account; import EACH as its own DMA project:"
     for a in "${account_archives[@]}"; do
         print_color "$WHITE" "    • $a"
@@ -3034,3 +3513,7 @@ main() {
 }
 
 main "$@"
+main_status=$?
+# The archives were written, but some data is missing: say so in the exit code.
+[[ ${#INCOMPLETE_ITEMS[@]} -eq 0 ]] || exit "$EXIT_INCOMPLETE"
+[[ $main_status -eq 0 ]] || exit "$main_status"

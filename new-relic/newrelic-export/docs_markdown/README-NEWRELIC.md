@@ -184,6 +184,18 @@ curl -s -X POST https://api.newrelic.com/graphql \
   --dashboards --debug
 ```
 
+### Exit Codes (bash)
+
+| Code | Meaning |
+|---|---|
+| `0` | Export complete. Every archive holds all the data that was asked for. |
+| `1` | Bad arguments, missing tools (`curl`, `jq`, `tar`), or the accounts could not be discovered. |
+| `2` | New Relic rejected the API key (HTTP 401 or 403) on the first call. Nothing was exported and no archive was written. |
+| `3` | The archives were written, but some data could not be read: a page or batch failed after 3 attempts, NerdGraph returned a cursor it had already returned, a query returned errors, or the legacy channel export reached its 100-page limit. The run ends with `Export finished with problems` and a list of what is missing. The same list is in each archive's `manifest.json` (`"export_complete": false` and `"incomplete"`) and in `dma-env-summary.md`. |
+
+On code 3, check `export.log`, fix the cause and run the export again before you upload, if you can. If you
+upload the archives anyway, the listed files are missing data. The PowerShell script does not use these codes yet.
+
 ---
 
 ## Export Options Reference
@@ -203,6 +215,7 @@ curl -s -X POST https://api.newrelic.com/graphql \
 | `--rbac` | `-Rbac` | off | Users and groups (contains PII) |
 | `--usage` | `-Usage` | off | Usage analytics (NRQL queries on audit data) |
 | `--supplemental` | — | off | All 13 supplemental types (bash only). One type: `--ai-workflows`, `--ai-destinations`, `--muting-rules`, `--drop-rules`, `--log-configs`, `--lookup-tables`, `--events-to-metrics`, `--entity-tags`, `--data-partitions`, `--log-obfuscation`, `--pipeline-cloud-rules`, `--key-transactions`, `--browser-apps`. Subtract with `--no-<type>` or `--no-supplemental` |
+| `--estimate` | — | off | Count what the export would collect and print an approximate request total, then exit. Bash only. Collects nothing and writes no archive; it still calls the API (a few small count queries per account) and needs the API key. With no type flags it counts the 5 core types |
 | `--anonymize` | `-Anonymize` | off | Also produce SHA-256 masked archive |
 | `--output-dir DIR` | `-OutputDir DIR` | `/tmp/dma_newrelic_...` | Custom working directory |
 | `--debug` | `-Debug` | off | Verbose logging |
@@ -241,11 +254,21 @@ $env:HTTPS_PROXY = "https://proxy.example.com:8080"
 
 ### `401 Unauthorized`
 
-The API key is invalid or expired. Verify it starts with `NRAK-` and was created as a **User** key.
+The API key is invalid or expired. Verify it starts with `NRAK-` and was created as a **User** key. When the first
+call is rejected, the bash script stops with exit code 2 and writes no archive.
 
 ### `403 Forbidden`
 
 The API key's user lacks permissions on the requested account. Check [Required Permissions](#required-permissions).
+When the first call is rejected, the bash script stops with exit code 2 and writes no archive.
+
+### `Export finished with problems` (exit code 3)
+
+Some data could not be read, and the run lists each file that is missing data with the reason, for example
+`account_1234567/alerts/policies.json: policy page 2 failed after retries; later pages not read`. Common causes are
+rate limiting or a network problem (run the export again), and a missing permission (for example log obfuscation
+rules, which need a role with log obfuscation permission; leave the type out with `--no-log-obfuscation`, or ask for
+the permission). See [Exit Codes](#exit-codes-bash).
 
 ### Empty results for a resource type
 
@@ -257,9 +280,16 @@ The API key's user lacks permissions on the requested account. Check [Required P
 
 Install jq: `brew install jq` (macOS) or `apt-get install jq` (Linux). The script depends on jq for JSON parsing — there is no Python fallback.
 
-### `$'\r': command not found` on first run (Windows)
+### `$'\r': command not found` or `bad interpreter: /bin/bash^M` (Windows line endings)
 
-The script was edited or downloaded with Windows CRLF line endings. The script auto-detects this and rewrites itself in place — let it complete the conversion and re-run.
+The script was saved with Windows (CRLF) line endings, for example by an editor or a Git checkout on Windows.
+
+- Run it with `bash dma-newrelic-export.sh ...`. The script finds the CRLF line endings, rewrites itself with Unix (LF)
+  line endings and runs again with the same options.
+- `./dma-newrelic-export.sh` cannot fix itself: the system reads the first line as `/bin/bash` followed by a carriage
+  return, finds no such program and stops before the script runs (`bad interpreter`). Use `bash dma-newrelic-export.sh`
+  once, or convert the file with `tr -d '\r' < dma-newrelic-export.sh > fixed.sh`.
+- If the script cannot rewrite the file (for example, it is read-only), it says so and stops.
 
 ### Slow export on large environments
 

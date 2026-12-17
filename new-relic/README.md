@@ -1,6 +1,6 @@
 # DMA New Relic Export Script
 
-**Version**: 1.4.4
+**Version**: 1.5.0
 **Last Updated**: December 2026
 
 > **Developed for Dynatrace One by Enterprise Solutions & Architecture**
@@ -136,6 +136,7 @@ Both scripts produce an identical `.tar.gz` archive that can be uploaded directl
 | `--supplemental` | — | All 13 supplemental types (bash only); one type with `--<type>`, e.g. `--key-transactions`; subtract with `--no-<type>` or `--no-supplemental` | off |
 | `--region US\|EU` | `-Region US\|EU` | API region (default: US) | US |
 | `--accounts IDs` | `-Accounts IDs` | Comma-separated account IDs (auto-discovers if omitted) | auto |
+| `--estimate` | — | Count what the export would collect and print an approximate request total, then exit (bash only). Collects nothing and writes no archive; it still calls the API with a few small count queries per account. With no type flags it counts the 5 core types | off |
 | `--anonymize` | `-Anonymize` | Also produce a SHA-256 masked archive | off |
 | `--output-dir DIR` | `-OutputDir DIR` | Custom working directory | system temp |
 | `--debug` | `-DebugMode` | Verbose logging | off |
@@ -204,7 +205,24 @@ dma_export_newrelic_YYYYMMDDTHHMMSSZ.tar.gz
 
 # Anonymized export (for sharing without PII)
 ./dma-newrelic-export.sh --api-key "NRAK-XXX" --accounts "1234567" --all --anonymize
+
+# Size an export first: object counts and an approximate request total, nothing collected
+./dma-newrelic-export.sh --api-key "NRAK-XXX" --accounts "1234567" --all --estimate
 ```
+
+### Exit codes and incomplete exports (bash)
+
+| Code | Meaning |
+|---|---|
+| `0` | Export complete |
+| `1` | Bad arguments, missing tools, or the accounts could not be discovered |
+| `2` | New Relic rejected the API key (HTTP 401/403) on the first call; nothing exported, no archive |
+| `3` | Archives written, but some data could not be read (a failed page or batch, a repeated cursor, a query error, a permission denial or a page limit) |
+
+On code 3 the run ends with `Export finished with problems` and lists each file that is missing data. The same list
+is in each archive's `manifest.json` (`"export_complete": false`, `"incomplete": [...]`) and in `dma-env-summary.md`.
+Check `export.log`, fix the cause and run the export again before you upload, if you can. See
+[README-NEWRELIC.md](newrelic-export/docs_markdown/README-NEWRELIC.md#exit-codes-bash).
 
 ---
 
