@@ -13,8 +13,9 @@ Complete prerequisites, permissions, and troubleshooting guide for running the N
 5. [Running the Export](#running-the-export)
 6. [Export Options Reference](#export-options-reference)
 7. [Network Requirements](#network-requirements)
-8. [Troubleshooting](#troubleshooting)
-9. [Known Limitations](#known-limitations)
+8. [Safety, Impact and Data Handling](#safety-impact-and-data-handling)
+9. [Troubleshooting](#troubleshooting)
+10. [Known Limitations](#known-limitations)
 
 ---
 
@@ -250,6 +251,142 @@ $env:HTTPS_PROXY = "https://proxy.example.com:8080"
 
 ---
 
+## Safety, Impact and Data Handling
+
+This section is for the people who approve the run: your security, platform and New Relic administrators. It
+describes the bash script, version 1.5.0.
+
+**In short:** the script only reads configuration from the New Relic API and writes it to a file on the machine that
+runs it. It changes nothing in New Relic, sends nothing to Dynatrace or any other party, and does not touch your
+applications. It places a small, short load on one machine and a light, steady stream of requests on the New Relic
+API. The things to manage are the API key and the archive it produces, not the load.
+
+### What the script does and does not do
+
+| It does | It does not |
+|---|---|
+| Read dashboards, alerts, synthetic monitors, workloads, service levels and related configuration through the New Relic NerdGraph API, plus one REST v2 call for legacy alert channels | Create, update or delete anything in New Relic. Every request is a query or a read (`GET`); the script contains no mutations |
+| Write the results to an archive (`.tar.gz`) on the machine that runs it | Upload the archive anywhere, or send data to Dynatrace or any other host. There is no upload step and no telemetry |
+| Contact only `api.newrelic.com` (US) or `api.eu.newrelic.com` (EU) | Contact your applications, hosts or agents, or install anything |
+| Run on one machine, one request at a time | Ingest any data into New Relic |
+
+You decide when and whether the archive leaves your environment. `--anonymize` also writes a masked copy meant
+for sharing.
+
+### Everything depends on how much you export
+
+The load, run time and archive size grow with the size of your New Relic environment and with the options you
+choose. The access pattern and the kinds of data collected do not change with size: a larger environment means
+more of the same data.
+
+| What you have | What it affects |
+|---|---|
+| Accounts | The number of passes the script makes; run time and request count |
+| Dashboards | The largest responses (fetched 25 at a time), so memory and CPU; archive size; run time |
+| Alert policies and conditions | Request count and archive size |
+| Synthetic monitors | Request count and archive size |
+| Workloads and service levels | Request count (workloads are fetched in small batches) |
+
+The opt-in options `--rbac`, `--usage` and `--synthetic-scripts` add requests and data.
+
+**To size a run before you start, use `--estimate`.** It counts what the export would collect for the accounts and
+types you choose, prints an approximate request total and exits. It collects nothing and writes no archive, but it
+still calls the New Relic API (a few small count queries per account) and needs your API key.
+
+```bash
+./dma-newrelic-export.sh --all --accounts 1234567 --estimate
+```
+
+### What it uses on the machine
+
+The script is light. It needs no server, agent or installation.
+
+| Resource | What to expect |
+|---|---|
+| CPU | Low. It is single-threaded: `curl` and `jq` run one after another, with no parallel workers |
+| Memory | Low. Responses are held briefly in shell variables and parsed by `jq`; the largest are batches of dashboard definitions, several MB each |
+| Disk | Temporary working files plus the final archive. The working folder is compressed into the archive and then removed, so allow about twice the archive size while it runs, and make sure `--output-dir` has room |
+| Run time | Minutes to tens of minutes. A 500-dashboard account may take 2–5 minutes; large environments with many accounts can take longer |
+| Machine | Any workstation or jump host with bash 3.2 or later, `curl`, `jq`, `tar` and outbound HTTPS to the New Relic API |
+
+These figures describe how the script works. They are not benchmarks, so use `--estimate` and a first run on one
+account to plan larger ones.
+
+### What it uses on the New Relic API
+
+- **How many requests, and how much traffic.** Both grow with the number of accounts and objects, so there is no
+  single figure. `--estimate` gives the count for your accounts: it prints the number of objects of each type and
+  an approximate request total, assuming 200 items per page and counting the main collection calls only. The data
+  downloaded is your configuration, which the script writes to the archive; what it sends is only small queries. We
+  have not measured traffic in bytes.
+- **One request at a time.** The script pauses 50 ms between paged calls. After a failed call it retries up to 3
+  times, waiting 2 and then 4 seconds.
+- **Rate limits are shared.** New Relic's NerdGraph limits are about 25 concurrent requests and about 3,000
+  requests per minute per IP. A single sequential client stays far below both, but it uses the same API key limits
+  as your other integrations while it runs. Choose a quiet window if those integrations are busy.
+- **Your New Relic audit trail.** The API activity may appear there under the key owner's user. A dedicated user
+  for the run makes it easy to recognise. The script ingests no events, logs or metrics. Whether the query volume
+  has any billing effect on your account has not been assessed.
+- **Cost.** The script adds no ingest and needs no infrastructure. `--usage` runs 4 small NRQL queries on audit
+  data; leave it out if you want to avoid them.
+
+### Handling the key and the archive
+
+The data the script collects is configuration, and some of it is sensitive. Plan for these points before you run it.
+
+**The API key.**
+
+- Use a User API key (`NRAK-…`), not an ingest or license key. See [Required Permissions](#required-permissions).
+  The Admin role is the simplest choice. The table there lists the minimum read permissions for each resource, but
+  a role limited to those permissions has not been tested as a complete set, so try it on one account first.
+- Create a **dedicated key** for this run, run the script on a **machine you control**, and **revoke the key
+  afterwards**.
+- The script sends the key only in request headers to the New Relic API. While the script runs, the key is
+  visible in the process list on that machine, because it is passed to `curl`, so avoid shared hosts.
+
+**What the archive contains.**
+
+- Owner and creator **email addresses** appear in dashboards, alerts and workloads.
+- **Notification destination settings**, such as webhook URLs, are exported as written. A token inside a URL would
+  be included, so review `alerts/notification_channels.json` before the archive is shared.
+- **Legacy alert channels** have their credentials redacted, and their addresses are reduced to scheme and host.
+- **Synthetic secure credentials** are exported by name only, never by value.
+- The options you opt in to add more: `--rbac` exports users and groups (personal data), `--synthetic-scripts`
+  exports script text, which can contain embedded secrets, and `--usage` returns audit data that includes actor
+  email addresses.
+- The run log, `export.log`, is not included in the archive.
+
+### Risk assessment
+
+For each area: the expected technical impact, the resources it uses, the risk level and what to do about it. The
+levels assume a typical environment and the default scope. **Performance** and **Integrations** rise as the amount
+of data you export grows.
+
+| Area | Expected technical impact | Resource consumption | Risk | Recommended mitigation |
+|---|---|---|---|---|
+| Availability | None. The script reads configuration through the New Relic API and does not touch applications, hosts or agents | None | Low | Run outside change windows if you prefer |
+| Performance | Short-lived load on the one machine that runs the script | One sequential process; disk of about twice the archive size while it runs | Low | Use a workstation or jump host, off-peak, with free space in `--output-dir` |
+| Database | None. No customer database is accessed, and nothing is written to New Relic: the script only reads | None | Low | None needed |
+| Security | The key can read your account's configuration. The archive holds owner emails and, with opt-in options, user lists and script text. Webhook URLs in notification destinations are exported as written | Not applicable | Medium | Dedicated key on a host you control, revoked afterwards; leave out `--rbac` and `--synthetic-scripts` unless you need them; review the archive before it is shared |
+| Integrations | Shares the key's API rate limits with your other integrations while it runs | One request at a time, with 50 ms between paged calls | Low to Medium | Run in a quiet window; the script retries with backoff |
+| Network traffic | Outbound HTTPS to the New Relic API only; nothing is sent elsewhere | Grows with the size of the environment; use `--estimate` for the request count | Low | Allow only `api.newrelic.com` or `api.eu.newrelic.com` for this host |
+| Monitoring | Nothing is written to New Relic as events, logs or metrics. API activity may show in the audit trail under the key owner's user | A local `export.log` | Low | Use a dedicated user so the activity is easy to identify |
+| Costs | No ingest and no infrastructure. `--usage` runs 4 small NRQL queries. Any billing effect of query volume has not been assessed | None | Low | Skip `--usage` if you want to avoid those queries |
+
+No area rates High. Security rates Medium, and how you set up the run controls it.
+
+### Recommended first run
+
+1. Create a dedicated User API key for the run, and note its owner and role.
+2. Run `--estimate` for the accounts you plan to export, to see the counts and the approximate request total.
+3. Export **one representative account** with `--all`, without `--rbac` or `--synthetic-scripts`, on a host you control.
+4. Note the run time, archive size and the machine's load, to plan the larger runs.
+5. Have your security team review the archive before it leaves your environment. Use `--anonymize` for any copy
+   you share.
+6. Revoke the key and delete the working folder.
+
+---
+
 ## Troubleshooting
 
 ### `401 Unauthorized`
@@ -293,7 +430,7 @@ The script was saved with Windows (CRLF) line endings, for example by an editor 
 
 ### Slow export on large environments
 
-Normal. Each resource type requires paginated API calls. A 500-dashboard account may take 2–5 minutes. Use `--debug` to monitor progress.
+Normal. Each resource type requires paginated API calls. A 500-dashboard account may take 2–5 minutes. Use `--debug` to monitor progress, and `--estimate` to size a run before you start ([Safety, Impact and Data Handling](#safety-impact-and-data-handling)).
 
 ---
 
